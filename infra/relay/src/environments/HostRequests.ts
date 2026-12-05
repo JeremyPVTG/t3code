@@ -792,7 +792,8 @@ const make = Effect.gen(function* () {
         to: "cancelled",
         set: { decidedAt: now },
       });
-      return hostView(cancelled ?? found, now);
+      const current = cancelled ?? (yield* store.get(found.requestId)) ?? found;
+      return hostView(current, now);
     },
   );
 
