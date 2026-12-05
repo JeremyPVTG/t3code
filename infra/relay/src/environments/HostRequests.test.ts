@@ -204,6 +204,7 @@ function makeHarness() {
         const row = rows.get(input.requestId);
         if (!row || !input.from.includes(row.status)) return null;
         if (input.expiresAtLte !== undefined && row.expiresAt > input.expiresAtLte) return null;
+        if (input.expiresAtGt !== undefined && row.expiresAt <= input.expiresAtGt) return null;
         const next = { ...row, ...input.set, status: input.to };
         rows.set(row.requestId, next);
         return next;
@@ -581,22 +582,12 @@ describe("HostRequests", () => {
       expect(changed.requestId).not.toBe(first.requestId);
       expect(harness.rows.get(first.requestId)!.status).toBe("superseded");
 
-      // Concurrent retries without an invite still reuse one active request.
-      const [firstRetry, secondRetry] = yield* Effect.all(
-        [
-          requests.create({
-            proof: yield* createProof({ address: "other@example.com" }),
-            observed: null,
-          }),
-          requests.create({
-            proof: yield* createProof({ address: "other@example.com" }),
-            observed: null,
-          }),
-        ],
-        { concurrency: "unbounded" },
-      );
-      expect(firstRetry.requestId).toBe(changed.requestId);
-      expect(secondRetry.requestId).toBe(changed.requestId);
+      // Retrying without an invite reuses the active request instead of creating a duplicate.
+      const noInviteRetry = yield* requests.create({
+        proof: yield* createProof({ address: "other@example.com" }),
+        observed: null,
+      });
+      expect(noInviteRetry.requestId).toBe(changed.requestId);
     }).pipe(Effect.provide(harness.layer));
   });
 

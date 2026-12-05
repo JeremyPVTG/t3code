@@ -33,6 +33,7 @@ function makeFakeRelay() {
   const state = {
     status: "pending" as RelayHostRequestStatus,
     relinkChallenge: false,
+    pollError: null as { readonly status: number; readonly body: Record<string, unknown> } | null,
     created: [] as Array<Record<string, unknown>>,
     spent: new Set<string>(),
     requests: 0,
@@ -52,6 +53,12 @@ function makeFakeRelay() {
       });
       assert.isFalse(state.spent.has(String(claims.jti)), "each proof is fresh");
       state.spent.add(String(claims.jti));
+      if (claims.action === "poll" && state.pollError !== null) {
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify(state.pollError.body), { status: state.pollError.status }),
+        );
+      }
       if (claims.action === "create") state.created.push(claims);
       if (claims.action === "cancel" && (state.status === "pending" || state.status === "approved"))
         state.status = "cancelled";
@@ -290,9 +297,9 @@ it.effect("keeps retrying when linking fails after approval or during recovery r
     );
     assert.strictEqual(differentInviteError._tag, "HostEnrollmentInputError");
 
-    // Once locally confirmed for the challenge account, `completeHostEnrollmentLink` retries
-    // tunnel recovery registration without re-running `/link`, and fails on `revoked` so
-    // enrollment does not finalize `linked` prematurely.
+    // Once locally confirmed for the challenge account and the relay already reports `linked`,
+    // `completeHostEnrollmentLink` retries recovery registration without re-running `/link`, while
+    // `approved` always runs `/link` and `revoked` fails so enrollment does not finalize prematurely.
     yield* secrets.set(CLOUD_ENDPOINT_CONFIRMED_ORIGIN, new TextEncoder().encode("{}"));
     const challengeForUser1 = `${Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "t3-env-link-challenge+jwt" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "user_1" })).toString("base64url")}.sig`;
     let linkCalls = 0;
@@ -301,6 +308,7 @@ it.effect("keeps retrying when linking fails after approval or during recovery r
       HostEnrollment.completeHostEnrollmentLink({
         record: reusedInvite,
         challenge: challengeForUser1,
+        relayStatus: "linked",
         link: Effect.sync(() => {
           linkCalls += 1;
         }),
@@ -318,6 +326,7 @@ it.effect("keeps retrying when linking fails after approval or during recovery r
     yield* HostEnrollment.completeHostEnrollmentLink({
       record: reusedInvite,
       challenge: challengeForUser1,
+      relayStatus: "linked",
       link: Effect.sync(() => {
         linkCalls += 1;
       }),
@@ -329,6 +338,50 @@ it.effect("keeps retrying when linking fails after approval or during recovery r
     });
     assert.strictEqual(linkCalls, 0);
     assert.strictEqual(registerCalls, 2);
+
+    yield* HostEnrollment.completeHostEnrollmentLink({
+      record: reusedInvite,
+      challenge: challengeForUser1,
+      relayStatus: "approved",
+      link: Effect.sync(() => {
+        linkCalls += 1;
+      }),
+      registerRecovery: Effect.sync(() => {
+        registerCalls += 1;
+        return { status: "ready" as const };
+      }),
+      requestRecovery: () => Effect.void,
+    });
+    assert.strictEqual(linkCalls, 1);
+    assert.strictEqual(registerCalls, 3);
+
+    // While locally linked (`completed_managed`), creating a new request for a different
+    // recipient refuses under the lock instead of creating a stray relay request.
+    const alreadyLinkedError = yield* Effect.flip(
+      HostEnrollment.createHostRequest({
+        relayUrl: RELAY,
+        address: "other@example.com",
+        inviteCode: null,
+        reported,
+      }),
+    );
+    assert.strictEqual(alreadyLinkedError._tag, "HostEnrollmentAlreadyLinkedError");
+
+    // Ambiguous proof refusals (e.g. temporary clock skew) keep the request active so polling
+    // resumes once the clock recovers.
+    relay.state.pollError = {
+      status: 400,
+      body: {
+        _tag: "RelayHostRequestInvalidError",
+        code: "host_request_invalid",
+        reason: "invalid_proof",
+        traceId: "trace-clock-skew",
+      },
+    };
+    assert.isTrue(yield* HostEnrollment.stepHostEnrollment(failing));
+    assert.strictEqual((yield* HostEnrollment.readLocalHostRequest)?.status, "approved");
+    assert.isNotNull((yield* HostEnrollment.readLocalHostRequest)?.lastError);
+    relay.state.pollError = null;
 
     // Clear the simulated link secrets, create a fresh request, and finish linking cleanly.
     yield* Effect.all([

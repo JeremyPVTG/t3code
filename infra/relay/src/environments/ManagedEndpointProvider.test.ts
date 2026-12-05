@@ -356,7 +356,11 @@ function makeAllocations(calls: AllocationCall[] = []) {
       Effect.sync(() => {
         calls.push({ operation: "claimDeprovision", input });
         const allocation = allocations.get(allocationKey(input));
-        if (allocation === undefined || allocation.generation !== input.generation) {
+        if (
+          allocation === undefined ||
+          allocation.generation !== input.generation ||
+          (input.expectedTunnelId !== undefined && allocation.tunnelId !== input.expectedTunnelId)
+        ) {
           return null;
         }
         mutate(allocationKey(input), (current) => current);

@@ -101,11 +101,29 @@ export class HostEnrollmentRegistrationRevokedError extends Schema.TaggedError<H
   { message: Schema.String },
 ) {}
 
+export class HostEnrollmentAlreadyLinkedError extends Schema.TaggedError<HostEnrollmentAlreadyLinkedError>()(
+  "HostEnrollmentAlreadyLinkedError",
+  { message: Schema.String },
+) {}
+
 const APPROVAL_INACTIVE_MESSAGE =
   "This approval is no longer active on T3 Connect. Run `t3 connect --for <email>` to ask again.";
 
 export const isActiveHostRequestStatus = (status: RelayHostRequestStatus): boolean =>
   status === "pending" || status === "approved";
+
+/** Returns a terminal local status only when the relay confirmed one or confirmed the request is gone. */
+export const terminalStatusForRefusal = (
+  error: HostEnrollmentRefusedError,
+): RelayHostRequestStatus | null => {
+  if (error.status !== null) {
+    return isActiveHostRequestStatus(error.status) ? null : error.status;
+  }
+  if (error.code === "host_request_not_found" || error.reason === "key_mismatch") {
+    return "expired";
+  }
+  return null;
+};
 
 /**
  * Classifies the local T3 Connect secret state so incomplete writes or unconfirmed managed
@@ -177,6 +195,9 @@ export const localUpdateForRelayView = (
       expiresAt: view.expiresAt,
       lastError: APPROVAL_INACTIVE_MESSAGE,
     };
+  }
+  if (view.status === "pending") {
+    return { status: "pending", expiresAt: view.expiresAt, lastError: null };
   }
   return { status: view.status, expiresAt: view.expiresAt };
 };
@@ -410,11 +431,24 @@ export const createHostRequest = Effect.fn("cloud.host_enrollment.create")(funct
               if (error.code === "host_request_rate_limited") {
                 return Effect.fail(error);
               }
+              const terminal = terminalStatusForRefusal(error);
+              if (terminal === null) {
+                return DateTime.now.pipe(
+                  Effect.flatMap((now) =>
+                    writeLocalHostRequestUnlocked({
+                      ...existing,
+                      updatedAt: DateTime.formatIso(now),
+                      lastError: error.message,
+                    }),
+                  ),
+                  Effect.andThen(Effect.fail(error)),
+                );
+              }
               return DateTime.now.pipe(
                 Effect.flatMap((now) =>
                   writeLocalHostRequestUnlocked({
                     ...existing,
-                    status: error.status ?? "expired",
+                    status: terminal,
                     updatedAt: DateTime.formatIso(now),
                     lastError: error.message,
                   }),
@@ -473,7 +507,16 @@ export const createHostRequest = Effect.fn("cloud.host_enrollment.create")(funct
           }
         }
       }
-      if (linkStatus === "incomplete") {
+      const latestLinkStatus = yield* readLocalCloudLinkStatus();
+      if (
+        latestLinkStatus === "completed_managed" ||
+        latestLinkStatus === "completed_publish_only"
+      ) {
+        return yield* new HostEnrollmentAlreadyLinkedError({
+          message: "This machine is already linked to T3 Connect. Nothing changed.",
+        });
+      }
+      if (latestLinkStatus === "incomplete") {
         return yield* new HostEnrollmentInputError({
           message:
             "This machine has an incomplete T3 Connect link. Run `t3 connect unlink` first, then try again.",
@@ -578,6 +621,7 @@ export const completeHostEnrollmentLink = Effect.fn("cloud.host_enrollment.compl
   function* <E1, R1, E2, R2, E3, R3>(input: {
     readonly record: LocalHostRequest;
     readonly challenge: string;
+    readonly relayStatus: RelayHostRequestStatus;
     readonly link: Effect.Effect<void, E1, R1>;
     readonly registerRecovery: Effect.Effect<
       | { readonly status: "ready" }
@@ -596,6 +640,7 @@ export const completeHostEnrollmentLink = Effect.fn("cloud.host_enrollment.compl
     ) => Effect.Effect<void, E3, R3>;
   }) {
     const alreadyActivated =
+      input.relayStatus === "linked" &&
       (yield* hasCompletedLocalCloudLink(input.record.managedTunnelsEnabled)) &&
       (yield* linkedAccountMatchesChallenge(input.challenge));
     if (!alreadyActivated) {
@@ -640,6 +685,7 @@ export const stepHostEnrollment = Effect.fn("cloud.host_enrollment.step")(functi
   link: (input: {
     readonly record: LocalHostRequest;
     readonly challenge: string;
+    readonly relayStatus: RelayHostRequestStatus;
   }) => Effect.Effect<void, E, R>,
 ) {
   const record = yield* readLocalHostRequest;
@@ -659,9 +705,17 @@ export const stepHostEnrollment = Effect.fn("cloud.host_enrollment.step")(functi
           keepPollingAfterRefusal = true;
           return Effect.succeed(null);
         }
-        // The relay forgot the request (pruned) or a key changed: nothing more can happen.
+        const terminal = terminalStatusForRefusal(error);
+        if (terminal !== null) {
+          return updateLocalHostRequest(record, {
+            status: terminal,
+            lastError: error.message,
+          }).pipe(Effect.as(null));
+        }
+        // Ambiguous proof refusals (e.g. temporary host clock skew) keep the request active so
+        // polling resumes once the clock recovers.
+        keepPollingAfterRefusal = true;
         return updateLocalHostRequest(record, {
-          status: error.status ?? "expired",
           lastError: error.message,
         }).pipe(Effect.as(null));
       },
@@ -680,7 +734,9 @@ export const stepHostEnrollment = Effect.fn("cloud.host_enrollment.step")(functi
   if (inFlight.status !== record.status || view.expiresAt !== record.expiresAt) {
     yield* updateLocalHostRequest(record, inFlight);
   }
-  const linked = yield* Effect.exit(link({ record, challenge: view.challenge }));
+  const linked = yield* Effect.exit(
+    link({ record, challenge: view.challenge, relayStatus: view.status }),
+  );
   if (linked._tag === "Success") {
     yield* updateLocalHostRequest(record, { status: "linked", lastError: null });
     return false;
@@ -715,6 +771,7 @@ export const runHostEnrollment = Effect.fn("cloud.host_enrollment.run")(function
   link: (input: {
     readonly record: LocalHostRequest;
     readonly challenge: string;
+    readonly relayStatus: RelayHostRequestStatus;
   }) => Effect.Effect<void, E, R>,
 ) {
   let activeSince: number | null = null;

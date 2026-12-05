@@ -135,7 +135,9 @@ interface EnableManagedEndpointRecoveryInput extends ManagedEndpointAllocationKe
 
 interface ClaimManagedEndpointDeprovisionInput extends ManagedEndpointAllocationKey {
   readonly generation: number;
-  /** Abort cleanup if an active link exists for this environment. */
+  /** Require the allocation to still reference this tunnel so stale cleanup/confirm cannot match a replacement at the same generation. */
+  readonly expectedTunnelId?: string | null;
+  /** Abort cleanup if an active managed link uses this environment's allocation. */
   readonly requireNoActiveLink?: boolean;
 }
 
@@ -703,6 +705,13 @@ const make = Effect.gen(function* () {
             and(
               whereAllocation(input),
               eq(relayManagedEndpointAllocations.generation, input.generation),
+              ...(input.expectedTunnelId === undefined
+                ? []
+                : [
+                    input.expectedTunnelId === null
+                      ? isNull(relayManagedEndpointAllocations.tunnelId)
+                      : eq(relayManagedEndpointAllocations.tunnelId, input.expectedTunnelId),
+                  ]),
               ...(input.requireNoActiveLink === true
                 ? [
                     notExists(
@@ -714,6 +723,7 @@ const make = Effect.gen(function* () {
                             eq(relayEnvironmentLinks.userId, input.userId),
                             eq(relayEnvironmentLinks.environmentId, input.environmentId),
                             isNull(relayEnvironmentLinks.revokedAt),
+                            eq(relayEnvironmentLinks.managedTunnelsEnabled, true),
                           ),
                         ),
                     ),

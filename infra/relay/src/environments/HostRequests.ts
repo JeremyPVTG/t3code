@@ -18,7 +18,7 @@ import {
   RELAY_HOST_REQUEST_TYP,
   verifyRelayJwt,
 } from "@t3tools/shared/relayJwt";
-import { and, eq, inArray, isNull, lt, lte, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lt, lte, notInArray, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import * as Context from "effect/Context";
 import * as Signature from "effect/crypto/Signature";
@@ -160,6 +160,7 @@ export class HostRequestStore extends Context.Service<
       readonly from: ReadonlyArray<RelayHostRequestStatus>;
       readonly to: RelayHostRequestStatus;
       readonly expiresAtLte?: string;
+      readonly expiresAtGt?: string;
       readonly set?: Partial<Pick<HostRequestRow, "approverUserId" | "decidedAt" | "expiresAt">>;
     }) => Effect.Effect<HostRequestRow | null, HostRequestPersistenceError>;
     readonly touch: (input: {
@@ -255,6 +256,7 @@ export const layerStore = Layer.effect(
                   );
               }
               const matched = stillActive.find((current) => sameHostRequest(current, row));
+              let remainingActive = stillActive;
               if (matched !== undefined) {
                 const updated = yield* db
                   .update(t)
@@ -262,16 +264,27 @@ export const layerStore = Layer.effect(
                     lastSeenAt: now,
                     ...(row.observedJson ? { observedJson: row.observedJson } : {}),
                   })
-                  .where(eq(t.requestId, matched.requestId))
+                  .where(
+                    and(
+                      eq(t.requestId, matched.requestId),
+                      inArray(t.status, [...ACTIVE]),
+                      gt(t.expiresAt, now),
+                    ),
+                  )
                   .returning();
-                return {
-                  _tag: "reused",
-                  row: updated[0] ?? matched,
-                } satisfies HostRequestCreateOrReplaceResult;
+                if (updated.length > 0) {
+                  return {
+                    _tag: "reused",
+                    row: updated[0]!,
+                  } satisfies HostRequestCreateOrReplaceResult;
+                }
+                remainingActive = stillActive.filter(
+                  (current) => current.requestId !== matched.requestId,
+                );
               }
               // Invites are unverified client correlation digests and grant no relay authority, so
               // all unverified requests share one recipient pending quota (excluding rows this host replaces).
-              const stillActiveIds = stillActive.map((current) => current.requestId);
+              const stillActiveIds = remainingActive.map((current) => current.requestId);
               const pendingRows = yield* db
                 .select({ count: sql<number>`count(*)::int` })
                 .from(t)
@@ -374,6 +387,7 @@ export const layerStore = Layer.effect(
               eq(t.requestId, input.requestId),
               inArray(t.status, [...input.from]),
               ...(input.expiresAtLte !== undefined ? [lte(t.expiresAt, input.expiresAtLte)] : []),
+              ...(input.expiresAtGt !== undefined ? [gt(t.expiresAt, input.expiresAtGt)] : []),
             ),
           )
           .returning()
@@ -845,11 +859,13 @@ const make = Effect.gen(function* () {
             : {
                 // Commit approved -> linked inside the link/credential transaction so a racing undo or expiry aborts before persisting anything.
                 beforeCommit: Effect.gen(function* () {
-                  if (row.expiresAt <= (yield* nowIso)) return false;
+                  const currentNow = yield* nowIso;
+                  if (row.expiresAt <= currentNow) return false;
                   const transitioned = yield* store.transition({
                     requestId: row.requestId,
                     from: ["approved"],
                     to: "linked",
+                    expiresAtGt: currentNow,
                   });
                   return transitioned !== null;
                 }),
@@ -900,23 +916,27 @@ const make = Effect.gen(function* () {
       if (row.hostKeyThumbprint !== input.hostKeyThumbprint) {
         return yield* new HostRequestInvalid({ reason: "key_mismatch" });
       }
+      const decideNow = yield* DateTime.now;
+      const decideNowText = DateTime.formatIso(decideNow);
       // An approval gets a full lifetime of its own, so a host that is offline for a while still links.
-      const extended = DateTime.formatIso(DateTime.add(now, REQUEST_LIFETIME));
+      const extended = DateTime.formatIso(DateTime.add(decideNow, REQUEST_LIFETIME));
       const approved = yield* store.transition({
         requestId: row.requestId,
         from: ["pending"],
         to: "approved",
+        expiresAtGt: decideNowText,
         set: {
           approverUserId: input.userId,
-          decidedAt: nowText,
+          decidedAt: decideNowText,
           expiresAt: extended > row.expiresAt ? extended : row.expiresAt,
         },
       });
       if (approved === null) {
+        const afterNow = yield* nowIso;
         const current = (yield* store.get(row.requestId)) ?? row;
-        return yield* new HostRequestConflict({ status: effectiveStatus(current, nowText) });
+        return yield* new HostRequestConflict({ status: effectiveStatus(current, afterNow) });
       }
-      return toClientRecord(approved, nowText);
+      return toClientRecord(approved, decideNowText);
     },
   );
 

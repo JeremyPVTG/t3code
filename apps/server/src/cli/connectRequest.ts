@@ -45,6 +45,7 @@ export const hostRequestFlags = {
 
 type HostRequestServiceOutcome =
   | { readonly status: "ready"; readonly message: string }
+  | { readonly status: "queued"; readonly message: string }
   | { readonly status: "unsupported"; readonly message: string; readonly nextAction: string }
   | { readonly status: "error"; readonly message: string; readonly nextAction: string };
 
@@ -179,43 +180,53 @@ export const requestHostEnrollment = Effect.fn("cli.connect.request_host")(funct
   );
   if (Option.isNone(installed)) return yield* fail("Could not install the T3 relay client.");
 
-  const record = yield* HostEnrollment.createHostRequest({
+  const maybeRecord = yield* HostEnrollment.createHostRequest({
     relayUrl: yield* relayUrlConfig,
     address,
     inviteCode: invite,
     reported: yield* HostEnrollment.hostReported(packageJson.version),
   }).pipe(
     Effect.provide(layerSigningKey),
+    Effect.asSome,
     Effect.catchTags({
+      HostEnrollmentAlreadyLinkedError: () => Effect.succeedNone,
       HostEnrollmentInputError: (error) => fail(error.message),
       HostEnrollmentRefusedError: (error) => fail(error.message),
       HostEnrollmentUnavailableError: (error) => fail(error.message),
     }),
   );
+  if (Option.isNone(maybeRecord)) {
+    return yield* Console.log(flags.json ? ALREADY_LINKED_JSON : ALREADY_LINKED);
+  }
+  const record = maybeRecord.value;
 
-  const service = yield* (yield* BootService.BootService).status;
   const serveCommand = yield* resolveHostCliHint("serve", flags.baseDir);
-  const serviceOutcome: HostRequestServiceOutcome = !service.supported
-    ? {
-        status: "unsupported",
-        message: `No background service on this machine. Keep \`${serveCommand}\` running so it can link after approval.`,
-        nextAction: serveCommand,
-      }
-    : yield* CliService.reconcileService().pipe(
-        Effect.map((result) => ({
-          status: "ready" as const,
-          message: result.changed
-            ? CliService.formatServiceChange(result)
-            : "Background service running.",
-        })),
-        Effect.catch((error) =>
-          Effect.succeed({
-            status: "error" as const,
-            message: `Background service not ready: ${error.message} The request stays pending; start T3 Code to finish linking.`,
-            nextAction: serveCommand,
-          }),
-        ),
-      );
+  const serviceOutcome: HostRequestServiceOutcome =
+    yield* (yield* BootService.BootService).status.pipe(
+      Effect.flatMap((service) =>
+        !service.supported
+          ? Effect.succeed<HostRequestServiceOutcome>({
+              status: "unsupported",
+              message: `No background service on this machine. Keep \`${serveCommand}\` running so it can link after approval.`,
+              nextAction: serveCommand,
+            })
+          : CliService.reconcileService().pipe(
+              Effect.map((result): HostRequestServiceOutcome => ({
+                status: result.changed && result.plan.handedOff === true ? "queued" : "ready",
+                message: result.changed
+                  ? CliService.formatServiceChange(result)
+                  : "Background service running.",
+              })),
+            ),
+      ),
+      Effect.catch((error) =>
+        Effect.succeed<HostRequestServiceOutcome>({
+          status: "error",
+          message: `Background service not ready: ${error.message} The request stays pending; start T3 Code to finish linking.`,
+          nextAction: serveCommand,
+        }),
+      ),
+    );
 
   yield* print(
     record,
@@ -245,7 +256,9 @@ const requireRecord = HostEnrollment.readLocalHostRequest.pipe(
 const describeStatus = (record: HostEnrollment.LocalHostRequest) => {
   switch (record.status) {
     case "pending":
-      return "Waiting for approval.";
+      return record.lastError
+        ? `Waiting for approval. Last status check failed and will retry: ${record.lastError}`
+        : "Waiting for approval.";
     case "approved":
       return record.lastError
         ? `Approved. Linking failed and will retry: ${record.lastError}`
@@ -284,14 +297,23 @@ const requestStatusCommand = Command.make("status", {
             Effect.provide(layerSigningKey),
             Effect.map((fresh) => HostEnrollment.localUpdateForRelayView(fresh, completedLocally)),
             Effect.catchTags({
-              HostEnrollmentRefusedError: (error) =>
-                error.code === "host_request_rate_limited"
-                  ? Effect.succeed(null)
-                  : Effect.succeed({
-                      status: error.status ?? ("expired" as const),
-                      expiresAt: record.expiresAt,
-                      lastError: error.message,
-                    }),
+              HostEnrollmentRefusedError: (error) => {
+                if (error.code === "host_request_rate_limited") {
+                  return Effect.succeed(null);
+                }
+                const terminal = HostEnrollment.terminalStatusForRefusal(error);
+                return Effect.succeed(
+                  terminal !== null
+                    ? {
+                        status: terminal,
+                        expiresAt: record.expiresAt,
+                        lastError: error.message,
+                      }
+                    : {
+                        lastError: error.message,
+                      },
+                );
+              },
               HostEnrollmentUnavailableError: () => Effect.succeed(null),
             }),
           );
@@ -333,18 +355,15 @@ const requestCancelCommand = Command.make("cancel", {
       Effect.gen(function* () {
         const record = yield* requireRecord;
         let next = record;
-        let linkedRemotelyPendingInstall = false;
+        let linkedRemotely = false;
         if (HostEnrollment.isActiveHostRequestStatus(record.status)) {
-          const completedLocally = yield* HostEnrollment.hasCompletedLocalCloudLink(
-            record.managedTunnelsEnabled,
-          );
           const cancelled = yield* HostEnrollment.cancelHostRequest(record).pipe(
             Effect.provide(layerSigningKey),
             Effect.map((view) => {
-              // Keep the local request active when the relay already linked but this host has not
-              // finished installing its credentials yet, so recovery can still complete.
-              if (view.status === "linked" && !completedLocally) {
-                linkedRemotelyPendingInstall = true;
+              // Never finalize an active local request from a refused cancel: the background
+              // worker may still need to finish local setup or retry managed-tunnel recovery registration.
+              if (view.status === "linked") {
+                linkedRemotely = true;
                 return { status: "approved" as const, expiresAt: view.expiresAt };
               }
               return { status: view.status, expiresAt: view.expiresAt };
@@ -366,7 +385,7 @@ const requestCancelCommand = Command.make("cancel", {
             ? formatResultJson(next)
             : next.status === "cancelled"
               ? "Request cancelled. It cannot be approved now."
-              : linkedRemotelyPendingInstall
+              : linkedRemotely && HostEnrollment.isActiveHostRequestStatus(next.status)
                 ? "The request was already linked on T3 Connect and could not be cancelled; waiting for this machine to finish connecting."
                 : `The request was already ${next.status}.`,
         );

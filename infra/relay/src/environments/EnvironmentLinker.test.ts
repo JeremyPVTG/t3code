@@ -117,6 +117,7 @@ function layerTest(input?: {
   readonly consume?: DpopProofs.DpopProofReplay["Service"]["consume"];
   readonly deprovision?: ManagedEndpointProvider.ManagedEndpointProvider["Service"]["deprovision"];
   readonly provision?: ManagedEndpointProvider.ManagedEndpointProvider["Service"]["provision"];
+  readonly reconcileOrigin?: ManagedEndpointProvider.ManagedEndpointProvider["Service"]["reconcileOrigin"];
   readonly confirmProvisioned?: ManagedEndpointProvider.ManagedEndpointProvider["Service"]["confirmProvisioned"];
 }) {
   return EnvironmentLinker.layer.pipe(
@@ -147,7 +148,7 @@ function layerTest(input?: {
           revokeForEnvironmentPublicKey: () => Effect.succeed(false),
         }),
         Layer.succeed(ManagedEndpointProvider.ManagedEndpointProvider, {
-          reconcileOrigin: () => Effect.succeed("ready"),
+          reconcileOrigin: input?.reconcileOrigin ?? (() => Effect.succeed("ready")),
           prepareDeprovision: input?.prepareDeprovision ?? (() => Effect.succeed(null)),
           deprovision: input?.deprovision ?? (() => Effect.succeed(true)),
           confirmProvisioned: input?.confirmProvisioned ?? (() => Effect.succeed(true)),
@@ -398,10 +399,15 @@ describe("EnvironmentLinker", () => {
         readonly requireNoActiveLink: boolean;
       }> = [];
       const confirmedGenerations: Array<number> = [];
+      const reconcileCalls: Array<{
+        readonly tunnelId: string;
+        readonly expectedGeneration: number | undefined;
+      }> = [];
       let activeLink: EnvironmentLinks.RelayLinkedEnvironmentRecord | null = null;
       let confirmResult = true;
       let nextGeneration = 1;
       let failProvisionInactive = false;
+      let originPendingResult = false;
       let seenActiveLinkRequirement: unknown = undefined;
       return Effect.gen(function* () {
         const linker = yield* EnvironmentLinker.EnvironmentLinker;
@@ -481,10 +487,45 @@ describe("EnvironmentLinker", () => {
           managedTunnelsEnabled: true,
           hostRequestId: "hr_stale",
         });
+
+        // 5. Deferred origin updates skip `reconcileOrigin` when `beforeCommit` aborts, and run
+        // it with `expectedGeneration: generation + 1` only after the transaction commits.
+        failProvisionInactive = false;
+        originPendingResult = true;
+        const abortedDeferred = yield* Effect.flip(
+          linker.link({
+            userId: "user_123",
+            request: { ...request, managedTunnelsEnabled: true },
+            beforeCommit: Effect.succeed(false),
+          }),
+        );
+        expect(abortedDeferred._tag).toBe("EnvironmentLinkCommitAborted");
+        expect(reconcileCalls).toEqual([]);
+
+        const committedDeferred = yield* linker.link({
+          userId: "user_123",
+          request: { ...request, managedTunnelsEnabled: true },
+          beforeCommit: Effect.succeed(true),
+        });
+        expect(committedDeferred.environmentId).toBe("env-link-test");
+        expect(reconcileCalls).toEqual([
+          {
+            tunnelId: `fresh-tunnel-${nextGeneration}`,
+            expectedGeneration: nextGeneration + 1,
+          },
+        ]);
       }).pipe(
         Effect.provide(
           layerTest({
             getForUser: () => Effect.succeed(activeLink),
+            reconcileOrigin: (input) =>
+              Effect.sync(() => {
+                reconcileCalls.push({
+                  tunnelId: input.tunnelId,
+                  expectedGeneration: input.expectedGeneration,
+                });
+                return "ready" as const;
+              }),
             provision: (input) => {
               seenActiveLinkRequirement = input.requireActiveLink;
               if (failProvisionInactive) {
@@ -510,6 +551,7 @@ describe("EnvironmentLinker", () => {
                     providerKind: "cloudflare_tunnel" as const,
                     connectorToken: "connector-token",
                   },
+                  ...(originPendingResult ? { originPending: true } : {}),
                   allocation: {
                     userId: "user_123",
                     environmentId: "env-link-test",

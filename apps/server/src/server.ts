@@ -1316,10 +1316,11 @@ const layerMakeServer = Layer.unwrap(
             }).pipe(Effect.forkScoped);
             // A machine set up with `t3 connect --for` links here once someone approves it.
             if (hasCloudPublicConfig) {
-              yield* HostEnrollment.runHostEnrollment(({ record, challenge }) =>
+              yield* HostEnrollment.runHostEnrollment(({ record, challenge, relayStatus }) =>
                 HostEnrollment.completeHostEnrollmentLink({
                   record,
                   challenge,
+                  relayStatus,
                   link: cloudLink.linkFromHostRequest(localOrigin, {
                     relayUrl: record.relayUrl,
                     requestId: record.requestId,

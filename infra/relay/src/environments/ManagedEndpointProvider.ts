@@ -148,6 +148,8 @@ export interface ManagedEndpointProvisioningResult {
   readonly runtime: RelayManagedEndpointRuntimeConfig;
   /** Exact post-provision allocation generation, used to coordinate link commit and abort cleanup. */
   readonly allocation?: ManagedEndpointProvisionedAllocation;
+  /** True when an existing ready tunnel was reused without updating ingress yet (reconcile after link commit). */
+  readonly originPending?: boolean;
 }
 
 export type ManagedEndpointOriginSyncResult = "ready" | "recovery_required";
@@ -171,6 +173,11 @@ export class ManagedEndpointProvider extends Context.Service<
        * liveness check and a fresh token, skipping ingress and DNS repair.
        */
       readonly reuseReadyTunnel?: boolean;
+      /**
+       * When an allocation already has a live ready tunnel on a different origin, return its
+       * token without mutating Cloudflare ingress so the caller can commit before reconciling.
+       */
+      readonly deferOriginUpdate?: boolean;
       /** Guard tunnel reservation and Cloudflare mutations against concurrent unlink/key replacement. */
       readonly requireActiveLink?: ManagedEndpointAllocations.ManagedEndpointActiveLinkRequirement;
     }) => Effect.Effect<ManagedEndpointProvisioningResult, ManagedEndpointProviderError>;
@@ -180,6 +187,10 @@ export class ManagedEndpointProvider extends Context.Service<
       readonly tunnelId: string;
       readonly origin: RelayManagedEndpointOrigin;
       readonly endpoint: RelayManagedEndpoint;
+      /** Only update ingress if this exact allocation generation is still current (no-op if superseded). */
+      readonly expectedGeneration?: number;
+      /** Guard ingress update against concurrent unlink/key replacement. */
+      readonly requireActiveLink?: ManagedEndpointAllocations.ManagedEndpointActiveLinkRequirement;
     }) => Effect.Effect<ManagedEndpointOriginSyncResult, ManagedEndpointProviderError>;
     /** Capture before revocation so a concurrent relink's newer allocation survives deprovision. */
     readonly prepareDeprovision: (input: {
@@ -768,6 +779,8 @@ const make = Effect.gen(function* () {
       readonly tunnelId: string;
       readonly origin: RelayManagedEndpointOrigin;
       readonly endpoint: RelayManagedEndpoint;
+      readonly expectedGeneration?: number;
+      readonly requireActiveLink?: ManagedEndpointAllocations.ManagedEndpointActiveLinkRequirement;
     }) {
       if (!isLoopbackOrigin(input.origin)) {
         return yield* new ManagedEndpointOriginNotAllowed({
@@ -794,6 +807,12 @@ const make = Effect.gen(function* () {
         allocation.readyAt === null
       ) {
         return "recovery_required";
+      }
+      if (
+        input.expectedGeneration !== undefined &&
+        allocation.generation !== input.expectedGeneration
+      ) {
+        return "ready";
       }
       const cf = yield* requireCloudflareSettings(config, input);
       const recordedEndpoint = ManagedEndpointAllocations.resolveReadyManagedEndpoint({
@@ -862,13 +881,17 @@ const make = Effect.gen(function* () {
         }
       }
 
+      const targetGeneration = input.expectedGeneration ?? allocation.generation;
       const updated = yield* allocations
         .withClaimedTunnel(
           {
             userId: input.userId,
             environmentId: input.environmentId,
             tunnelId: input.tunnelId,
-            generation: allocation.generation,
+            generation: targetGeneration,
+            ...(input.requireActiveLink === undefined
+              ? {}
+              : { requireActiveLink: input.requireActiveLink }),
           },
           tunnels
             .putConfiguration(input.tunnelId, {
@@ -891,7 +914,7 @@ const make = Effect.gen(function* () {
                   allocations
                     .markReady({
                       ...input,
-                      generation: allocation.generation,
+                      generation: targetGeneration,
                     })
                     .pipe(
                       Effect.map((updated) =>
@@ -912,6 +935,21 @@ const make = Effect.gen(function* () {
           ),
         );
       if (Option.isNone(updated) || updated.value === "stale") {
+        if (input.expectedGeneration !== undefined) {
+          const current = yield* allocations.get(input).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ManagedEndpointProvisioningFailed({
+                  ...input,
+                  stage: "load-allocation",
+                  cause,
+                }),
+            ),
+          );
+          return current !== null && current.tunnelId === input.tunnelId
+            ? "ready"
+            : "recovery_required";
+        }
         return yield* new ManagedEndpointProvisioningFailed({
           ...input,
           stage: "sync-origin",
@@ -940,6 +978,7 @@ const make = Effect.gen(function* () {
           userId: input.userId,
           environmentId: input.environmentId,
           generation: allocation.generation,
+          expectedTunnelId: allocation.tunnelId,
           ...(input.requireNoActiveLink === true ? { requireNoActiveLink: true } : {}),
         })
         .pipe(
@@ -1087,6 +1126,7 @@ const make = Effect.gen(function* () {
             userId: target.userId,
             environmentId: target.environmentId,
             generation: target.generation,
+            expectedTunnelId: target.tunnelId,
           })
           .pipe(
             Effect.mapError(
@@ -1381,6 +1421,17 @@ const make = Effect.gen(function* () {
         const reused = yield* reuseReadyTunnel(allocation, input.origin);
         if (Option.isSome(reused)) {
           return reused.value;
+        }
+      }
+      if (
+        input.deferOriginUpdate === true &&
+        allocation.origin !== null &&
+        (allocation.origin.localHttpHost !== input.origin.localHttpHost ||
+          allocation.origin.localHttpPort !== input.origin.localHttpPort)
+      ) {
+        const reused = yield* reuseReadyTunnel(allocation, allocation.origin);
+        if (Option.isSome(reused)) {
+          return { ...reused.value, originPending: true };
         }
       }
 

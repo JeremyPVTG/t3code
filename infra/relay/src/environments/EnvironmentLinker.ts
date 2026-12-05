@@ -377,6 +377,7 @@ const make = Effect.gen(function* () {
               userId: input.userId,
               environmentId: verified.environmentId,
               origin: verified.origin,
+              deferOriginUpdate: true,
               ...(input.requireActiveKey === true
                 ? {
                     requireActiveLink: {
@@ -530,10 +531,52 @@ const make = Effect.gen(function* () {
                   ),
           ),
         );
+      let finalEndpoint = endpoint;
+      let finalRuntime = provisioned?.runtime ?? null;
+      if (
+        provisioned?.originPending === true &&
+        provisionedAllocation !== null &&
+        provisionedAllocation.tunnelId !== null
+      ) {
+        // An existing ready tunnel's ingress was left untouched until commit succeeded; apply the
+        // new origin now against the exact generation confirmed in the transaction above.
+        const syncStatus = yield* managedEndpointProvider.reconcileOrigin({
+          userId: input.userId,
+          environmentId: verified.environmentId,
+          tunnelId: provisionedAllocation.tunnelId,
+          origin: verified.origin,
+          endpoint: provisioned.endpoint,
+          expectedGeneration: provisionedAllocation.generation + 1,
+          requireActiveLink: {
+            environmentPublicKey: verified.environmentPublicKey,
+            managedTunnelsEnabled: true,
+          },
+        });
+        if (syncStatus === "recovery_required") {
+          const repaired = yield* managedEndpointProvider.provision({
+            userId: input.userId,
+            environmentId: verified.environmentId,
+            origin: verified.origin,
+            ...(input.requireActiveKey === true
+              ? {
+                  requireActiveLink: {
+                    environmentPublicKey: verified.environmentPublicKey,
+                    managedTunnelsEnabled: input.request.managedTunnelsEnabled,
+                    ...(input.recoveryHostRequestId === undefined
+                      ? {}
+                      : { hostRequestId: input.recoveryHostRequestId }),
+                  },
+                }
+              : {}),
+          });
+          finalEndpoint = repaired.endpoint;
+          finalRuntime = repaired.runtime;
+        }
+      }
       return {
         environmentId: verified.environmentId,
-        endpoint,
-        endpointRuntime: provisioned?.runtime ?? null,
+        endpoint: finalEndpoint,
+        endpointRuntime: finalRuntime,
         environmentCredential,
       };
     }),
