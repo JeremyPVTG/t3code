@@ -202,6 +202,10 @@ it.effect("keeps retrying when linking fails after approval or during recovery r
     assert.strictEqual(reused.status, "approved");
     assert.strictEqual(relay.state.created.length, createdBeforeRetry);
 
+    // A delayed `pending` reply must never regress an `approved` local request back to `pending`.
+    assert.isNull(yield* HostEnrollment.updateLocalHostRequest(reused, { status: "pending" }));
+    assert.strictEqual((yield* HostEnrollment.readLocalHostRequest)?.status, "approved");
+
     // A different recipient that shares the same masked prefix (`t***@example.com`) must NOT
     // reuse the approved request.
     const collisionError = yield* Effect.flip(
@@ -241,6 +245,90 @@ it.effect("keeps retrying when linking fails after approval or during recovery r
       ).status,
       "approved",
     );
+
+    // Clear the simulated link secrets and verify invite-bound requests reuse recovery for the
+    // exact same invite while rejecting a different invite.
+    yield* Effect.all([
+      secrets.remove(CLOUD_LINKED_USER_ID),
+      secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+      secrets.remove(CLOUD_MINT_PUBLIC_KEY),
+      secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
+      secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
+    ]);
+    const inviteA = `t3inv_${"a".repeat(43)}`;
+    const inviteB = `t3inv_${"b".repeat(43)}`;
+    relay.state.status = "pending";
+    const withInvite = yield* HostEnrollment.createHostRequest({
+      relayUrl: RELAY,
+      address: "theo@example.com",
+      inviteCode: inviteA,
+      reported,
+    });
+    relay.state.status = "linked";
+    relay.state.relinkChallenge = true;
+    yield* HostEnrollment.stepHostEnrollment(failing);
+    yield* secrets.set(CLOUD_LINKED_USER_ID, new TextEncoder().encode("user_1"));
+    yield* secrets.set(RELAY_ENVIRONMENT_CREDENTIAL_SECRET, new TextEncoder().encode("t3env_ok"));
+    yield* secrets.set(CLOUD_MINT_PUBLIC_KEY, new TextEncoder().encode("mint-pk"));
+    yield* secrets.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, new TextEncoder().encode("{}"));
+    const createdBeforeInviteRetry = relay.state.created.length;
+    const reusedInvite = yield* HostEnrollment.createHostRequest({
+      relayUrl: RELAY,
+      address: "theo@example.com",
+      inviteCode: inviteA,
+      reported,
+    });
+    assert.strictEqual(reusedInvite.requestId, withInvite.requestId);
+    assert.strictEqual(relay.state.created.length, createdBeforeInviteRetry);
+    const differentInviteError = yield* Effect.flip(
+      HostEnrollment.createHostRequest({
+        relayUrl: RELAY,
+        address: "theo@example.com",
+        inviteCode: inviteB,
+        reported,
+      }),
+    );
+    assert.strictEqual(differentInviteError._tag, "HostEnrollmentInputError");
+
+    // Once locally confirmed for the challenge account, `completeHostEnrollmentLink` retries
+    // tunnel recovery registration without re-running `/link`, and fails on `revoked` so
+    // enrollment does not finalize `linked` prematurely.
+    yield* secrets.set(CLOUD_ENDPOINT_CONFIRMED_ORIGIN, new TextEncoder().encode("{}"));
+    const challengeForUser1 = `${Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "t3-env-link-challenge+jwt" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "user_1" })).toString("base64url")}.sig`;
+    let linkCalls = 0;
+    let registerCalls = 0;
+    const revokedFailure = yield* Effect.flip(
+      HostEnrollment.completeHostEnrollmentLink({
+        record: reusedInvite,
+        challenge: challengeForUser1,
+        link: Effect.sync(() => {
+          linkCalls += 1;
+        }),
+        registerRecovery: Effect.sync(() => {
+          registerCalls += 1;
+          return { status: "revoked" as const };
+        }),
+        requestRecovery: () => Effect.void,
+      }),
+    );
+    assert.strictEqual(revokedFailure._tag, "HostEnrollmentRegistrationRevokedError");
+    assert.strictEqual(linkCalls, 0);
+    assert.strictEqual(registerCalls, 1);
+
+    yield* HostEnrollment.completeHostEnrollmentLink({
+      record: reusedInvite,
+      challenge: challengeForUser1,
+      link: Effect.sync(() => {
+        linkCalls += 1;
+      }),
+      registerRecovery: Effect.sync(() => {
+        registerCalls += 1;
+        return { status: "ready" as const };
+      }),
+      requestRecovery: () => Effect.void,
+    });
+    assert.strictEqual(linkCalls, 0);
+    assert.strictEqual(registerCalls, 2);
 
     // Clear the simulated link secrets, create a fresh request, and finish linking cleanly.
     yield* Effect.all([

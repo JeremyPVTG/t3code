@@ -247,6 +247,7 @@ export const relayHostRequests = pgTable(
     lastSeenAt: varchar("last_seen_at", { length: 64 }).notNull(),
     expiresAt: varchar("expires_at", { length: 64 }).notNull(),
     decidedAt: varchar("decided_at", { length: 64 }),
+    recoveryRevokedAt: varchar("recovery_revoked_at", { length: 64 }),
   },
   (table) => [
     index("idx_relay_host_requests_address").on(table.addressDigest, table.createdAt),

@@ -1317,22 +1317,18 @@ const layerMakeServer = Layer.unwrap(
             // A machine set up with `t3 connect --for` links here once someone approves it.
             if (hasCloudPublicConfig) {
               yield* HostEnrollment.runHostEnrollment(({ record, challenge }) =>
-                cloudLink
-                  .linkFromHostRequest(localOrigin, {
+                HostEnrollment.completeHostEnrollmentLink({
+                  record,
+                  challenge,
+                  link: cloudLink.linkFromHostRequest(localOrigin, {
                     relayUrl: record.relayUrl,
                     requestId: record.requestId,
                     challenge,
                     managedTunnelsEnabled: record.managedTunnelsEnabled,
-                  })
-                  .pipe(
-                    Effect.andThen(cloudLink.registerManagedTunnelRecovery(localOrigin)),
-                    Effect.flatMap((registration) =>
-                      registration.status === "recovery_required"
-                        ? endpointRuntime.requestRecovery(registration.config)
-                        : Effect.void,
-                    ),
-                    Effect.tap(() => Effect.logInfo("T3 Connect host request linked")),
-                  ),
+                  }),
+                  registerRecovery: cloudLink.registerManagedTunnelRecovery(localOrigin),
+                  requestRecovery: (config) => endpointRuntime.requestRecovery(config),
+                }).pipe(Effect.tap(() => Effect.logInfo("T3 Connect host request linked"))),
               ).pipe(Effect.forkScoped);
             }
             const wantsCliLink = hasCloudPublicConfig

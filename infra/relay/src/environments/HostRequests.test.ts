@@ -136,6 +136,7 @@ const STRANGER = "user_stranger";
 function makeHarness() {
   const rows = new Map<string, HostRequests.HostRequestRow>();
   const spent = new Set<string>();
+  const consumedExpiries: Array<{ readonly iat: number; readonly expiresAtMs: number }> = [];
   const activeLinks = new Map<string, string>();
   const linkCalls: Array<{ userId: string; challengeUserId: string | null }> = [];
   let onLink: (() => void) | undefined;
@@ -214,10 +215,57 @@ function makeHarness() {
         onTouch?.();
       }),
     deleteExpiredBefore: () => Effect.succeed(0),
+    hasUnrevokedRecovery: (input) =>
+      Effect.sync(() => {
+        const row = rows.get(input.requestId);
+        return (
+          row !== undefined &&
+          row.status === "linked" &&
+          row.recoveryRevokedAt === null &&
+          row.expiresAt > input.now
+        );
+      }),
+  });
+
+  const envLinksLayer = Layer.mock(EnvironmentLinks.EnvironmentLinks, {
+    getForUser: (input) =>
+      failActiveLinkLookup
+        ? Effect.fail(
+            new EnvironmentLinks.EnvironmentLinkLookupPersistenceError({
+              userId: input.userId,
+              environmentId: input.environmentId,
+              cause: new Error("db timeout"),
+            }),
+          )
+        : Effect.succeed(
+            activeLinks.get(`${input.userId}:${input.environmentId}`) === undefined
+              ? null
+              : ({
+                  environmentPublicKey: activeLinks.get(`${input.userId}:${input.environmentId}`)!,
+                } as EnvironmentLinks.RelayLinkedEnvironmentRecord),
+          ),
+    revokeForUser: (input) =>
+      Effect.sync(() => {
+        const deleted = activeLinks.delete(`${input.userId}:${input.environmentId}`);
+        if (deleted) {
+          for (const [id, row] of rows) {
+            if (
+              row.approverUserId === input.userId &&
+              row.environmentId === input.environmentId &&
+              row.status === "linked" &&
+              row.recoveryRevokedAt === null
+            ) {
+              rows.set(id, { ...row, recoveryRevokedAt: "2026-12-05T00:00:00.000Z" });
+            }
+          }
+        }
+        return deleted;
+      }),
   });
 
   const layer = HostRequests.layer.pipe(
     Layer.provideMerge(RelayTokens.layer.pipe(Layer.provide(CloudMintSigner.layer))),
+    Layer.provideMerge(envLinksLayer),
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(HostRequests.HostRequestStore, store),
@@ -234,34 +282,16 @@ function makeHarness() {
             Effect.sync(() => {
               // Matches relay_dpop_proofs.thumbprint varchar(128).
               expect(input.thumbprint.length).toBeLessThanOrEqual(128);
+              consumedExpiries.push({
+                iat: input.iat,
+                expiresAtMs: input.expiresAt.epochMilliseconds,
+              });
               const key = `${input.thumbprint}:${input.jti}`;
               if (spent.has(key)) return false;
               spent.add(key);
               return true;
             }),
           pruneExpired: Effect.void,
-        }),
-        Layer.mock(EnvironmentLinks.EnvironmentLinks, {
-          getForUser: (input) =>
-            failActiveLinkLookup
-              ? Effect.fail(
-                  new EnvironmentLinks.EnvironmentLinkLookupPersistenceError({
-                    userId: input.userId,
-                    environmentId: input.environmentId,
-                    cause: new Error("db timeout"),
-                  }),
-                )
-              : Effect.succeed(
-                  activeLinks.get(`${input.userId}:${input.environmentId}`) === undefined
-                    ? null
-                    : ({
-                        environmentPublicKey: activeLinks.get(
-                          `${input.userId}:${input.environmentId}`,
-                        )!,
-                      } as EnvironmentLinks.RelayLinkedEnvironmentRecord),
-                ),
-          revokeForUser: (input) =>
-            Effect.sync(() => activeLinks.delete(`${input.userId}:${input.environmentId}`)),
         }),
       ),
     ),
@@ -327,6 +357,7 @@ function makeHarness() {
 
   return {
     rows,
+    consumedExpiries,
     activeLinks,
     linkCalls,
     setOnLink: (fn: (() => void) | undefined) => {
@@ -686,6 +717,51 @@ describe("HostRequests", () => {
       expect(polledAfterRace.status).toBe("approved");
       expect(polledAfterRace.challenge).not.toBeNull();
       expect(harness.rows.get(raceExpire.requestId)!.status).toBe("approved");
+
+      // Proof replay rows survive through clock tolerance (`+61s`) and cap far-future `exp`.
+      const farFutureIat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+      const farFutureProof = sign(
+        {
+          iss: `t3-env:${ENV}`,
+          aud: RELAY,
+          sub: ENV,
+          jti: NodeCrypto.randomUUID(),
+          iat: farFutureIat,
+          exp: farFutureIat + 86_400,
+          environmentId: ENV,
+          environmentPublicKey: hostKeys.publicKey,
+          action: "poll",
+          requestId: raceExpire.requestId,
+        },
+        RELAY_HOST_REQUEST_TYP,
+        hostKeys.privateKey,
+      );
+      yield* requests.poll({
+        requestId: raceExpire.requestId,
+        proof: farFutureProof,
+        observed: null,
+      });
+      const lastConsumed = harness.consumedExpiries.at(-1)!;
+      expect(lastConsumed.expiresAtMs).toBe((farFutureIat + 300 + 60 + 1) * 1_000);
+
+      // Once a linked host is unlinked and re-linked under a new incarnation with the same key,
+      // the older host request cannot recover or overwrite the replacement link.
+      const originalLink = yield* requests.link({
+        requestId: raceExpire.requestId,
+        proof: yield* linkProof(polledAfterRace.challenge!),
+      });
+      expect(originalLink.cloudUserId).toBe(OWNER);
+      const envLinks = yield* EnvironmentLinks.EnvironmentLinks;
+      expect(yield* envLinks.revokeForUser({ userId: OWNER, environmentId: ENV })).toBe(true);
+      // Simulate re-linking the same environment and key (e.g. publish-only) after unlink.
+      harness.activeLinks.set(`${OWNER}:${ENV}`, hostKeys.publicKey);
+      const afterRelinkPoll = yield* requests.poll({
+        requestId: raceExpire.requestId,
+        proof: yield* actionProof(raceExpire.requestId, "poll"),
+        observed: null,
+      });
+      expect(afterRelinkPoll.status).toBe("linked");
+      expect(afterRelinkPoll.challenge).toBeNull();
     }).pipe(Effect.provide(harness.layer));
   });
 

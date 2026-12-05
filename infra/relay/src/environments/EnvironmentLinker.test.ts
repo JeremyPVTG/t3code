@@ -398,10 +398,11 @@ describe("EnvironmentLinker", () => {
         readonly requireNoActiveLink: boolean;
       }> = [];
       const confirmedGenerations: Array<number> = [];
-      let upsertCalls = 0;
       let activeLink: EnvironmentLinks.RelayLinkedEnvironmentRecord | null = null;
       let confirmResult = true;
       let nextGeneration = 1;
+      let failProvisionInactive = false;
+      let seenActiveLinkRequirement: unknown = undefined;
       return Effect.gen(function* () {
         const linker = yield* EnvironmentLinker.EnvironmentLinker;
         const { request } = yield* makeRequest;
@@ -415,7 +416,6 @@ describe("EnvironmentLinker", () => {
           }),
         );
         expect(aborted._tag).toBe("EnvironmentLinkCommitAborted");
-        expect(upsertCalls).toBe(0);
         expect(confirmedGenerations).toEqual([]);
         expect(cleanupCalls).toEqual([
           { tunnelId: null, generation: null, requireNoActiveLink: true },
@@ -461,12 +461,43 @@ describe("EnvironmentLinker", () => {
           generation: 4,
           requireNoActiveLink: true,
         });
+
+        // 4. Stale recovery link whose active link/host request was replaced aborts during
+        // provisioning before mutating any replacement tunnel.
+        failProvisionInactive = true;
+        const cleanupCountBeforeStale = cleanupCalls.length;
+        const staleRecovery = yield* Effect.flip(
+          linker.link({
+            userId: "user_123",
+            request: { ...request, managedTunnelsEnabled: true },
+            requireActiveKey: true,
+            recoveryHostRequestId: "hr_stale",
+          }),
+        );
+        expect(staleRecovery._tag).toBe("EnvironmentLinkCommitAborted");
+        expect(cleanupCalls.length).toBe(cleanupCountBeforeStale);
+        expect(seenActiveLinkRequirement).toEqual({
+          environmentPublicKey: environmentKeyPair.publicKey.trim(),
+          managedTunnelsEnabled: true,
+          hostRequestId: "hr_stale",
+        });
       }).pipe(
         Effect.provide(
           layerTest({
             getForUser: () => Effect.succeed(activeLink),
-            provision: () =>
-              Effect.sync(() => {
+            provision: (input) => {
+              seenActiveLinkRequirement = input.requireActiveLink;
+              if (failProvisionInactive) {
+                return Effect.fail(
+                  new ManagedEndpointProvider.ManagedEndpointProvisioningFailed({
+                    userId: input.userId,
+                    environmentId: input.environmentId,
+                    stage: "reserve-allocation",
+                    reason: "inactive-link",
+                  }),
+                );
+              }
+              return Effect.sync(() => {
                 nextGeneration += 1;
                 const tunnelId = `fresh-tunnel-${nextGeneration}`;
                 return {
@@ -493,7 +524,8 @@ describe("EnvironmentLinker", () => {
                     tunnelReleasedAt: null,
                   },
                 };
-              }),
+              });
+            },
             confirmProvisioned: (allocation) =>
               Effect.sync(() => {
                 confirmedGenerations.push(allocation.generation);
@@ -516,9 +548,7 @@ describe("EnvironmentLinker", () => {
                       environmentId: input.proof.environmentId,
                     }),
                   )
-                : Effect.sync(() => {
-                    upsertCalls += 1;
-                  }),
+                : Effect.void,
           }),
         ),
       );

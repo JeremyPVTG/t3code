@@ -70,6 +70,7 @@ const ManagedEndpointProvisioningStage = Schema.Literals([
 
 const ManagedEndpointProvisioningFailureReason = Schema.Literals([
   "claim-lost",
+  "inactive-link",
   "endpoint-mismatch",
   "invalid-tunnel-response",
 ]);
@@ -170,6 +171,8 @@ export class ManagedEndpointProvider extends Context.Service<
        * liveness check and a fresh token, skipping ingress and DNS repair.
        */
       readonly reuseReadyTunnel?: boolean;
+      /** Guard tunnel reservation and Cloudflare mutations against concurrent unlink/key replacement. */
+      readonly requireActiveLink?: ManagedEndpointAllocations.ManagedEndpointActiveLinkRequirement;
     }) => Effect.Effect<ManagedEndpointProvisioningResult, ManagedEndpointProviderError>;
     readonly reconcileOrigin: (input: {
       readonly userId: string;
@@ -1322,6 +1325,9 @@ const make = Effect.gen(function* () {
           environmentId: input.environmentId,
           hostname: requestedHostname,
           tunnelName: requestedTunnelName,
+          ...(input.requireActiveLink === undefined
+            ? {}
+            : { requireActiveLink: input.requireActiveLink }),
         })
         .pipe(
           Effect.mapError(
@@ -1333,6 +1339,19 @@ const make = Effect.gen(function* () {
                 hostname: requestedHostname,
                 tunnelName: requestedTunnelName,
                 cause,
+              }),
+          ),
+          Effect.filterOrFail(
+            (reserved): reserved is ManagedEndpointAllocations.ManagedEndpointAllocation =>
+              reserved !== null,
+            () =>
+              new ManagedEndpointProvisioningFailed({
+                userId: input.userId,
+                environmentId: input.environmentId,
+                stage: "reserve-allocation",
+                reason: "inactive-link",
+                hostname: requestedHostname,
+                tunnelName: requestedTunnelName,
               }),
           ),
         );
@@ -1405,6 +1424,9 @@ const make = Effect.gen(function* () {
           environmentId: input.environmentId,
           tunnelId: tunnel.id,
           generation: allocation.generation,
+          ...(input.requireActiveLink === undefined
+            ? {}
+            : { requireActiveLink: input.requireActiveLink }),
         })
         .pipe(
           Effect.mapError(
@@ -1440,6 +1462,9 @@ const make = Effect.gen(function* () {
             environmentId: input.environmentId,
             tunnelId: tunnel.id,
             generation: tunnelGeneration,
+            ...(input.requireActiveLink === undefined
+              ? {}
+              : { requireActiveLink: input.requireActiveLink }),
           },
           tunnels
             .putConfiguration(tunnel.id, {
@@ -1509,6 +1534,9 @@ const make = Effect.gen(function* () {
             environmentId: input.environmentId,
             tunnelId: tunnel.id,
             generation: tunnelGeneration,
+            ...(input.requireActiveLink === undefined
+              ? {}
+              : { requireActiveLink: input.requireActiveLink }),
           },
           Effect.gen(function* () {
             const dnsRecordId = yield* ensureDnsRecord(

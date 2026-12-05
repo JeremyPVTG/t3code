@@ -13,7 +13,8 @@ CREATE TABLE "relay_host_requests" (
 	"created_at" varchar(64) NOT NULL,
 	"last_seen_at" varchar(64) NOT NULL,
 	"expires_at" varchar(64) NOT NULL,
-	"decided_at" varchar(64)
+	"decided_at" varchar(64),
+	"recovery_revoked_at" varchar(64)
 );
 --> statement-breakpoint
 CREATE INDEX "idx_relay_host_requests_address" ON "relay_host_requests" ("address_digest","created_at");--> statement-breakpoint

@@ -5,6 +5,7 @@ import {
   RelayHostRequestStatus,
   RelayProtectedError,
   type RelayHostRequestReported,
+  type RelayManagedEndpointRuntimeConfig,
 } from "@t3tools/contracts/relay";
 import {
   hostInviteDigest,
@@ -13,7 +14,11 @@ import {
   hostRequestWords,
   maskHostRequestAddress,
 } from "@t3tools/shared/hostRequest";
-import { normalizeRelayIssuer, RELAY_HOST_REQUEST_TYP } from "@t3tools/shared/relayJwt";
+import {
+  decodeRelayJwt,
+  normalizeRelayIssuer,
+  RELAY_HOST_REQUEST_TYP,
+} from "@t3tools/shared/relayJwt";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -59,6 +64,7 @@ export const LocalHostRequest = Schema.Struct({
   words: Schema.Array(Schema.String),
   maskedAddress: Schema.String,
   addressDigest: Schema.optionalKey(Schema.String),
+  inviteDigest: Schema.optionalKey(Schema.NullOr(Schema.String)),
   managedTunnelsEnabled: Schema.Boolean,
   status: RelayHostRequestStatus,
   expiresAt: Schema.String,
@@ -88,6 +94,11 @@ export class HostEnrollmentRefusedError extends Schema.TaggedError<HostEnrollmen
 export class HostEnrollmentUnavailableError extends Schema.TaggedError<HostEnrollmentUnavailableError>()(
   "HostEnrollmentUnavailableError",
   { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
+) {}
+
+export class HostEnrollmentRegistrationRevokedError extends Schema.TaggedError<HostEnrollmentRegistrationRevokedError>()(
+  "HostEnrollmentRegistrationRevokedError",
+  { message: Schema.String },
 ) {}
 
 const APPROVAL_INACTIVE_MESSAGE =
@@ -379,17 +390,19 @@ export const createHostRequest = Effect.fn("cloud.host_enrollment.create")(funct
     Effect.gen(function* () {
       const maskedAddress = maskHostRequestAddress(address);
       const addressDigest = hostRequestAddressDigest(address);
+      const inviteDigest = inviteCode === null ? null : hostInviteDigest(inviteCode);
       const existing = yield* readLocalHostRequest;
       const linkStatus = yield* readLocalCloudLinkStatus();
 
       // If an approved request is still recovering after a partial install or failed connector
-      // startup, reuse it only for the same normalized recipient instead of discarding recovery.
+      // startup, reuse it only for the same key, relay, recipient, and invite instead of discarding recovery.
       if (
         existing !== null &&
         existing.status === "approved" &&
+        existing.hostKeyThumbprint === thumbprint &&
         existing.relayUrl === input.relayUrl &&
         existing.addressDigest === addressDigest &&
-        inviteCode === null
+        existing.inviteDigest === inviteDigest
       ) {
         const fresh = yield* pollHostRequest(existing).pipe(
           Effect.catchTags({
@@ -470,7 +483,7 @@ export const createHostRequest = Effect.fn("cloud.host_enrollment.create")(funct
       const proof = yield* signHostProof(input.relayUrl, {
         action: "create",
         address,
-        inviteDigest: inviteCode === null ? null : hostInviteDigest(inviteCode),
+        inviteDigest,
         managedTunnelsEnabled: true,
         reported: input.reported,
       });
@@ -483,6 +496,7 @@ export const createHostRequest = Effect.fn("cloud.host_enrollment.create")(funct
         words: hostRequestWords({ requestId: view.requestId, hostKeyThumbprint: thumbprint }),
         maskedAddress,
         addressDigest,
+        inviteDigest,
         managedTunnelsEnabled: true,
         status: view.status,
         expiresAt: view.expiresAt,
@@ -529,11 +543,13 @@ export const updateLocalHostRequest = Effect.fn("cloud.host_enrollment.record_st
   return yield* withHostRequestLock(
     Effect.gen(function* () {
       const current = yield* readLocalHostRequest;
-      // Another command replaced, cleared, or finalized the request meanwhile; leave its record alone.
+      // Another command replaced, cleared, finalized, or advanced the request (a delayed `pending`
+      // reply must never regress `approved` back to `pending`).
       if (
         current === null ||
         current.requestId !== record.requestId ||
-        !isActiveHostRequestStatus(current.status)
+        !isActiveHostRequestStatus(current.status) ||
+        (current.status === "approved" && update.status === "pending")
       ) {
         return null;
       }
@@ -543,6 +559,81 @@ export const updateLocalHostRequest = Effect.fn("cloud.host_enrollment.record_st
     }),
   );
 });
+
+// Untraced: runs inside traced `cloud.host_enrollment.complete_link`.
+const linkedAccountMatchesChallenge = Effect.fnUntraced(function* (challenge: string) {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const linkedUser = yield* secrets.get(CLOUD_LINKED_USER_ID);
+  if (Option.isNone(linkedUser)) return false;
+  const claims = yield* decodeRelayJwt(challenge).pipe(Effect.option);
+  if (Option.isNone(claims) || typeof claims.value.sub !== "string") return false;
+  return new TextDecoder().decode(linkedUser.value) === claims.value.sub;
+});
+
+/**
+ * Links an approved host request and registers managed-tunnel recovery without restarting an
+ * already-confirmed tunnel on transient registration retries, while keeping revoked links retryable.
+ */
+export const completeHostEnrollmentLink = Effect.fn("cloud.host_enrollment.complete_link")(
+  function* <E1, R1, E2, R2, E3, R3>(input: {
+    readonly record: LocalHostRequest;
+    readonly challenge: string;
+    readonly link: Effect.Effect<void, E1, R1>;
+    readonly registerRecovery: Effect.Effect<
+      | { readonly status: "ready" }
+      | { readonly status: "not_linked" }
+      | { readonly status: "revoked" }
+      | { readonly status: "superseded" }
+      | {
+          readonly status: "recovery_required";
+          readonly config: RelayManagedEndpointRuntimeConfig;
+        },
+      E2,
+      R2
+    >;
+    readonly requestRecovery: (
+      config: RelayManagedEndpointRuntimeConfig,
+    ) => Effect.Effect<void, E3, R3>;
+  }) {
+    const alreadyActivated =
+      (yield* hasCompletedLocalCloudLink(input.record.managedTunnelsEnabled)) &&
+      (yield* linkedAccountMatchesChallenge(input.challenge));
+    if (!alreadyActivated) {
+      yield* input.link;
+    }
+    if (!input.record.managedTunnelsEnabled) return;
+    const current = yield* readLocalHostRequest;
+    if (
+      current === null ||
+      current.requestId !== input.record.requestId ||
+      !isActiveHostRequestStatus(current.status)
+    ) {
+      return;
+    }
+    const registration = yield* input.registerRecovery;
+    if (registration.status === "revoked") {
+      return yield* new HostEnrollmentRegistrationRevokedError({
+        message: "T3 Connect rejected the linked credential during managed tunnel registration.",
+      });
+    }
+    if (registration.status === "superseded") {
+      const after = yield* readLocalHostRequest;
+      if (
+        after !== null &&
+        after.requestId === input.record.requestId &&
+        isActiveHostRequestStatus(after.status)
+      ) {
+        return yield* new HostEnrollmentRegistrationRevokedError({
+          message: "T3 Connect credentials changed during managed tunnel registration.",
+        });
+      }
+      return;
+    }
+    if (registration.status === "recovery_required") {
+      yield* input.requestRecovery(registration.config);
+    }
+  },
+);
 
 /** One poll. Links when the relay hands out a challenge. Returns whether to keep polling. */
 export const stepHostEnrollment = Effect.fn("cloud.host_enrollment.step")(function* <E, R>(

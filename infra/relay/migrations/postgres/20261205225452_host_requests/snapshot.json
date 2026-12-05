@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "b8ab32e0-bc98-4603-962e-4496a9d982cc",
+  "id": "d1d96f84-d617-4b9b-8301-4849eb81cd21",
   "prevIds": ["fd15874c-bb6e-4797-a26b-1ff1b8ee3f2e"],
   "footprints": [
     {
@@ -341,6 +341,22 @@
         "schema": "public",
         "table": "relay_host_requests",
         "name": "decided_at",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_host_requests",
+        "name": "recovery_revoked_at",
         "type": "varchar(64)",
         "typeSchema": null,
         "notNull": false,

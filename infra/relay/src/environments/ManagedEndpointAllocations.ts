@@ -11,7 +11,11 @@ import * as SqlError from "effect/sql/SqlError";
 
 import * as RelayDb from "../db.ts";
 import { isManagedEndpointHostname, managedEndpointForHostname } from "../deploymentConfig.ts";
-import { relayEnvironmentLinks, relayManagedEndpointAllocations } from "../persistence/schema.ts";
+import {
+  relayEnvironmentLinks,
+  relayHostRequests,
+  relayManagedEndpointAllocations,
+} from "../persistence/schema.ts";
 
 export interface ManagedEndpointAllocation {
   readonly userId: string;
@@ -86,14 +90,22 @@ interface ManagedEndpointAllocationKey {
   readonly environmentId: string;
 }
 
+export interface ManagedEndpointActiveLinkRequirement {
+  readonly environmentPublicKey: string;
+  readonly managedTunnelsEnabled: boolean;
+  readonly hostRequestId?: string;
+}
+
 interface ReserveManagedEndpointAllocationInput extends ManagedEndpointAllocationKey {
   readonly hostname: string;
   readonly tunnelName: string;
+  readonly requireActiveLink?: ManagedEndpointActiveLinkRequirement;
 }
 
 interface RecordManagedEndpointTunnelInput extends ManagedEndpointAllocationKey {
   readonly tunnelId: string;
   readonly generation: number;
+  readonly requireActiveLink?: ManagedEndpointActiveLinkRequirement;
 }
 
 interface RecordManagedEndpointDnsInput extends ManagedEndpointAllocationKey {
@@ -112,6 +124,7 @@ interface ClaimManagedEndpointReleaseInput extends ManagedEndpointAllocationKey 
   readonly tunnelId: string;
   readonly generation: number;
   readonly markReleased?: boolean;
+  readonly requireActiveLink?: ManagedEndpointActiveLinkRequirement;
 }
 
 interface EnableManagedEndpointRecoveryInput extends ManagedEndpointAllocationKey {
@@ -141,7 +154,7 @@ export class ManagedEndpointAllocations extends Context.Service<
     ) => Effect.Effect<ManagedEndpointAllocation | null, ManagedEndpointAllocationPersistenceError>;
     readonly reserve: (
       input: ReserveManagedEndpointAllocationInput,
-    ) => Effect.Effect<ManagedEndpointAllocation, ManagedEndpointAllocationPersistenceError>;
+    ) => Effect.Effect<ManagedEndpointAllocation | null, ManagedEndpointAllocationPersistenceError>;
     readonly recordTunnel: (
       input: RecordManagedEndpointTunnelInput,
     ) => Effect.Effect<number | null, ManagedEndpointAllocationPersistenceError>;
@@ -201,6 +214,57 @@ const whereAllocation = (input: ManagedEndpointAllocationKey) =>
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
 
+  // Acquires row locks in strict global order (`links` -> `host_requests`, before `allocations`)
+  // so stale recovery calls cannot mutate or configure a tunnel after unlink/replacement.
+  // Untraced: always runs inside traced `relay.managed_endpoint_allocations.*` spans.
+  const lockActiveLink = Effect.fnUntraced(function* (
+    input: ManagedEndpointAllocationKey & {
+      readonly requireActiveLink: ManagedEndpointActiveLinkRequirement;
+    },
+  ) {
+    const now = DateTime.formatIso(yield* DateTime.now);
+    const linkRows = yield* db
+      .select({ environmentId: relayEnvironmentLinks.environmentId })
+      .from(relayEnvironmentLinks)
+      .where(
+        and(
+          eq(relayEnvironmentLinks.userId, input.userId),
+          eq(relayEnvironmentLinks.environmentId, input.environmentId),
+          eq(
+            relayEnvironmentLinks.environmentPublicKey,
+            input.requireActiveLink.environmentPublicKey,
+          ),
+          eq(
+            relayEnvironmentLinks.managedTunnelsEnabled,
+            input.requireActiveLink.managedTunnelsEnabled,
+          ),
+          isNull(relayEnvironmentLinks.revokedAt),
+        ),
+      )
+      .limit(1)
+      .for("update");
+    if (linkRows.length === 0) return false;
+    if (input.requireActiveLink.hostRequestId !== undefined) {
+      const requestRows = yield* db
+        .select({ requestId: relayHostRequests.requestId })
+        .from(relayHostRequests)
+        .where(
+          and(
+            eq(relayHostRequests.requestId, input.requireActiveLink.hostRequestId),
+            eq(relayHostRequests.approverUserId, input.userId),
+            eq(relayHostRequests.environmentId, input.environmentId),
+            eq(relayHostRequests.status, "linked"),
+            isNull(relayHostRequests.recoveryRevokedAt),
+            sql`${relayHostRequests.expiresAt} > ${now}`,
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (requestRows.length === 0) return false;
+    }
+    return true;
+  });
+
   return ManagedEndpointAllocations.of({
     get: Effect.fn("relay.managed_endpoint_allocations.get")(function* (
       input: ManagedEndpointAllocationKey,
@@ -250,42 +314,64 @@ const make = Effect.gen(function* () {
       input: ReserveManagedEndpointAllocationInput,
     ) {
       const now = DateTime.formatIso(yield* DateTime.now);
+      const insertRow = db
+        .insert(relayManagedEndpointAllocations)
+        .values({
+          userId: input.userId,
+          environmentId: input.environmentId,
+          hostname: input.hostname,
+          tunnelName: input.tunnelName,
+          createdAt: now,
+          updatedAt: now,
+        })
+        // Refreshing updatedAt makes a re-reserved row count toward the tunnel limit again.
+        .onConflictDoUpdate({
+          target: [
+            relayManagedEndpointAllocations.userId,
+            relayManagedEndpointAllocations.environmentId,
+          ],
+          set: { updatedAt: now },
+        })
+        .returning(allocationSelection);
       const inserted = yield* (
-        db
-          .insert(relayManagedEndpointAllocations)
-          .values({
-            ...input,
-            createdAt: now,
-            updatedAt: now,
-          })
-          // Refreshing updatedAt makes a re-reserved row count toward the tunnel limit again.
-          .onConflictDoUpdate({
-            target: [
-              relayManagedEndpointAllocations.userId,
-              relayManagedEndpointAllocations.environmentId,
-            ],
-            set: { updatedAt: now },
-          })
-          .returning(allocationSelection)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ManagedEndpointAllocationPersistenceError({
-                  operation: "reserve",
-                  stage: "database-request",
-                  ...input,
-                  cause,
-                }),
-            ),
-          )
+        input.requireActiveLink === undefined
+          ? insertRow
+          : db.$client.withTransaction(
+              Effect.gen(function* () {
+                const active = yield* lockActiveLink({
+                  userId: input.userId,
+                  environmentId: input.environmentId,
+                  requireActiveLink: input.requireActiveLink!,
+                });
+                if (!active) return null;
+                return yield* insertRow;
+              }),
+            )
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ManagedEndpointAllocationPersistenceError({
+              operation: "reserve",
+              stage: "database-request",
+              userId: input.userId,
+              environmentId: input.environmentId,
+              hostname: input.hostname,
+              tunnelName: input.tunnelName,
+              cause,
+            }),
+        ),
       );
+      if (inserted === null) return null;
 
       const allocation = inserted[0];
       if (allocation === undefined) {
         return yield* new ManagedEndpointAllocationPersistenceError({
           operation: "reserve",
           stage: "resolve-reservation",
-          ...input,
+          userId: input.userId,
+          environmentId: input.environmentId,
+          hostname: input.hostname,
+          tunnelName: input.tunnelName,
         });
       }
 
@@ -294,7 +380,7 @@ const make = Effect.gen(function* () {
     recordTunnel: Effect.fn("relay.managed_endpoint_allocations.record_tunnel")(function* (
       input: RecordManagedEndpointTunnelInput,
     ) {
-      return yield* db
+      const updateRow = db
         .update(relayManagedEndpointAllocations)
         .set({
           tunnelId: input.tunnelId,
@@ -313,19 +399,35 @@ const make = Effect.gen(function* () {
             eq(relayManagedEndpointAllocations.generation, input.generation),
           ),
         )
-        .returning({ generation: relayManagedEndpointAllocations.generation })
-        .pipe(
-          Effect.map((rows) => rows[0]?.generation ?? null),
-          Effect.mapError(
-            (cause) =>
-              new ManagedEndpointAllocationPersistenceError({
-                operation: "record-tunnel",
-                stage: "database-request",
-                ...input,
-                cause,
+        .returning({ generation: relayManagedEndpointAllocations.generation });
+      return yield* (
+        input.requireActiveLink === undefined
+          ? updateRow
+          : db.$client.withTransaction(
+              Effect.gen(function* () {
+                const active = yield* lockActiveLink({
+                  userId: input.userId,
+                  environmentId: input.environmentId,
+                  requireActiveLink: input.requireActiveLink!,
+                });
+                if (!active) return [];
+                return yield* updateRow;
               }),
-          ),
-        );
+            )
+      ).pipe(
+        Effect.map((rows) => rows[0]?.generation ?? null),
+        Effect.mapError(
+          (cause) =>
+            new ManagedEndpointAllocationPersistenceError({
+              operation: "record-tunnel",
+              stage: "database-request",
+              userId: input.userId,
+              environmentId: input.environmentId,
+              tunnelId: input.tunnelId,
+              cause,
+            }),
+        ),
+      );
     }),
     recordDns: Effect.fn("relay.managed_endpoint_allocations.record_dns")(function* (
       input: RecordManagedEndpointDnsInput,
@@ -559,24 +661,30 @@ const make = Effect.gen(function* () {
           });
         return yield* db.$client
           .withTransaction(
-            db
-              .select({ generation: relayManagedEndpointAllocations.generation })
-              .from(relayManagedEndpointAllocations)
-              .where(
-                and(
-                  whereAllocation(input),
-                  eq(relayManagedEndpointAllocations.tunnelId, input.tunnelId),
-                  eq(relayManagedEndpointAllocations.generation, input.generation),
-                ),
-              )
-              .limit(1)
-              .for("update")
-              .pipe(
-                Effect.mapError(lockError),
-                Effect.flatMap((rows) =>
-                  rows.length === 0 ? Effect.succeedNone : Effect.asSome(effect),
-                ),
-              ),
+            Effect.gen(function* () {
+              if (input.requireActiveLink !== undefined) {
+                const active = yield* lockActiveLink({
+                  userId: input.userId,
+                  environmentId: input.environmentId,
+                  requireActiveLink: input.requireActiveLink,
+                }).pipe(Effect.mapError(lockError));
+                if (!active) return Option.none();
+              }
+              const rows = yield* db
+                .select({ generation: relayManagedEndpointAllocations.generation })
+                .from(relayManagedEndpointAllocations)
+                .where(
+                  and(
+                    whereAllocation(input),
+                    eq(relayManagedEndpointAllocations.tunnelId, input.tunnelId),
+                    eq(relayManagedEndpointAllocations.generation, input.generation),
+                  ),
+                )
+                .limit(1)
+                .for("update")
+                .pipe(Effect.mapError(lockError));
+              return rows.length === 0 ? Option.none() : Option.some(yield* effect);
+            }),
           )
           .pipe(
             Effect.mapError((cause) => (SqlError.isSqlError(cause) ? lockError(cause) : cause)),

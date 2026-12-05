@@ -43,8 +43,16 @@ export const hostRequestFlags = {
   json: jsonFlag,
 } as const;
 
+type HostRequestServiceOutcome =
+  | { readonly status: "ready"; readonly message: string }
+  | { readonly status: "unsupported"; readonly message: string; readonly nextAction: string }
+  | { readonly status: "error"; readonly message: string; readonly nextAction: string };
+
 /** The structured result agents read. Never contains a secret or the full address. */
-const formatResultJson = (record: HostEnrollment.LocalHostRequest) =>
+const formatResultJson = (
+  record: HostEnrollment.LocalHostRequest,
+  service?: HostRequestServiceOutcome,
+) =>
   JSON.stringify(
     {
       requestId: record.requestId,
@@ -55,6 +63,7 @@ const formatResultJson = (record: HostEnrollment.LocalHostRequest) =>
       for: record.maskedAddress,
       expiresAt: record.expiresAt,
       lastError: record.lastError,
+      ...(service === undefined ? {} : { service }),
     },
     null,
     2,
@@ -120,8 +129,11 @@ export const requestHostEnrollment = Effect.fn("cli.connect.request_host")(funct
   if (!hasCloudPublicConfig) return yield* fail("T3 Connect is unavailable in this build.");
   yield* requireConnectAllowed;
   const statusCommand = yield* resolveHostCliHint("connect request status", flags.baseDir);
-  const print = (record: HostEnrollment.LocalHostRequest, text: string) =>
-    Console.log(flags.json ? formatResultJson(record) : text);
+  const print = (
+    record: HostEnrollment.LocalHostRequest,
+    text: string,
+    service?: HostRequestServiceOutcome,
+  ) => Console.log(flags.json ? formatResultJson(record, service) : text);
 
   // An already linked machine keeps its link. Unlinking first is an explicit choice.
   // While an active managed request is still finishing setup, let `createHostRequest` reuse its
@@ -182,16 +194,26 @@ export const requestHostEnrollment = Effect.fn("cli.connect.request_host")(funct
   );
 
   const service = yield* (yield* BootService.BootService).status;
-  const serviceNote = !service.supported
-    ? `No background service on this machine. Keep \`${yield* resolveHostCliHint("serve", flags.baseDir)}\` running so it can link after approval.`
+  const serveCommand = yield* resolveHostCliHint("serve", flags.baseDir);
+  const serviceOutcome: HostRequestServiceOutcome = !service.supported
+    ? {
+        status: "unsupported",
+        message: `No background service on this machine. Keep \`${serveCommand}\` running so it can link after approval.`,
+        nextAction: serveCommand,
+      }
     : yield* CliService.reconcileService().pipe(
-        Effect.map((result) =>
-          result.changed ? CliService.formatServiceChange(result) : "Background service running.",
-        ),
+        Effect.map((result) => ({
+          status: "ready" as const,
+          message: result.changed
+            ? CliService.formatServiceChange(result)
+            : "Background service running.",
+        })),
         Effect.catch((error) =>
-          Effect.succeed(
-            `Background service not ready: ${error.message} The request stays pending; start T3 Code to finish linking.`,
-          ),
+          Effect.succeed({
+            status: "error" as const,
+            message: `Background service not ready: ${error.message} The request stays pending; start T3 Code to finish linking.`,
+            nextAction: serveCommand,
+          }),
         ),
       );
 
@@ -206,9 +228,10 @@ export const requestHostEnrollment = Effect.fn("cli.connect.request_host")(funct
       "",
       "On a device signed in to that account, open T3 Connect, check that the words match, and add the machine.",
       "It connects by itself after approval, even after a restart. This command can exit now.",
-      serviceNote,
+      serviceOutcome.message,
       `Check: \`${statusCommand}\``,
     ].join("\n"),
+    serviceOutcome,
   );
 });
 
@@ -273,10 +296,9 @@ const requestStatusCommand = Command.make("status", {
             }),
           );
           if (polled !== null) {
-            current = (yield* HostEnrollment.updateLocalHostRequest(record, polled)) ?? {
-              ...record,
-              ...polled,
-            };
+            const updated = yield* HostEnrollment.updateLocalHostRequest(record, polled);
+            current = updated ??
+              (yield* HostEnrollment.readLocalHostRequest) ?? { ...record, ...polled };
           } else {
             const now = DateTime.formatIso(yield* DateTime.now);
             if (record.expiresAt <= now) {
@@ -335,10 +357,9 @@ const requestCancelCommand = Command.make("cancel", {
               HostEnrollmentUnavailableError: (error) => fail(error.message),
             }),
           );
-          next = (yield* HostEnrollment.updateLocalHostRequest(record, cancelled)) ?? {
-            ...record,
-            ...cancelled,
-          };
+          const updated = yield* HostEnrollment.updateLocalHostRequest(record, cancelled);
+          next = updated ??
+            (yield* HostEnrollment.readLocalHostRequest) ?? { ...record, ...cancelled };
         }
         yield* Console.log(
           flags.json

@@ -18,7 +18,7 @@ import {
   RELAY_HOST_REQUEST_TYP,
   verifyRelayJwt,
 } from "@t3tools/shared/relayJwt";
-import { and, eq, inArray, lt, lte, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, lte, notInArray, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import * as Context from "effect/Context";
 import * as Signature from "effect/crypto/Signature";
@@ -27,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
@@ -43,6 +44,9 @@ const REQUEST_LIFETIME = { days: 7 } as const;
 /** Rows stay readable as "expired" this long after expiry, then the cron deletes them. */
 const RETENTION_AFTER_EXPIRY = { days: 7 } as const;
 const MAX_PENDING_PER_ADDRESS = 10;
+const HOST_PROOF_MAX_AGE_SECONDS = 5 * 60;
+// Matches `verifyRelayJwt` clock tolerance so replay rows survive the full acceptance window.
+const HOST_PROOF_CLOCK_TOLERANCE_SECONDS = 60;
 /** Per client IP before proof verification or DB writes, bounding public request creation. */
 export const HOST_REQUEST_CREATE_RATE_LIMIT = { limit: 20, periodSeconds: 60 } as const;
 const ACTIVE: ReadonlyArray<RelayHostRequestStatus> = ["pending", "approved"];
@@ -166,6 +170,11 @@ export class HostRequestStore extends Context.Service<
     readonly deleteExpiredBefore: (
       cutoff: string,
     ) => Effect.Effect<number, HostRequestPersistenceError>;
+    /** True while `requestId` is still `linked`, unrevoked for recovery, and unexpired (row-locked). */
+    readonly hasUnrevokedRecovery: (input: {
+      readonly requestId: string;
+      readonly now: string;
+    }) => Effect.Effect<boolean, HostRequestPersistenceError>;
   }
 >()("t3code-relay/environments/HostRequests/HostRequestStore") {}
 
@@ -393,6 +402,25 @@ export const layerStore = Layer.effect(
             persistence("delete-expired"),
           );
       }),
+      hasUnrevokedRecovery: Effect.fn("HostRequestStore.hasUnrevokedRecovery")(function* (input) {
+        return yield* db
+          .select({ requestId: t.requestId })
+          .from(t)
+          .where(
+            and(
+              eq(t.requestId, input.requestId),
+              eq(t.status, "linked"),
+              isNull(t.recoveryRevokedAt),
+              sql`${t.expiresAt} > ${input.now}`,
+            ),
+          )
+          .limit(1)
+          .for("update")
+          .pipe(
+            Effect.map((rows) => rows.length > 0),
+            persistence("check-recovery"),
+          );
+      }),
     });
   }),
 );
@@ -546,6 +574,7 @@ const make = Effect.gen(function* () {
       typ: RELAY_HOST_REQUEST_TYP,
       issuer: `t3-env:${environmentId}`,
       audience,
+      maxTokenAge: `${HOST_PROOF_MAX_AGE_SECONDS} seconds`,
     }).pipe(
       Effect.provideService(Signature.Signature, signature),
       Effect.mapError((cause) => new HostRequestInvalid({ reason: "invalid_proof", cause })),
@@ -553,12 +582,22 @@ const make = Effect.gen(function* () {
     if (verified.sub !== environmentId || verified.environmentId !== environmentId) {
       return yield* new HostRequestInvalid({ reason: "invalid_proof" });
     }
+    // Bound replay retention to the exact acceptance window (`min(exp, iat + maxAge) + skew + 1s`)
+    // so proofs cannot replay during clock skew and far-future `exp` cannot retain rows indefinitely.
+    const replayExpiresSeconds =
+      Math.min(verified.exp, verified.iat + HOST_PROOF_MAX_AGE_SECONDS) +
+      HOST_PROOF_CLOCK_TOLERANCE_SECONDS +
+      1;
+    const replayExpiresAt = DateTime.make(replayExpiresSeconds * 1_000);
+    if (Option.isNone(replayExpiresAt)) {
+      return yield* new HostRequestInvalid({ reason: "invalid_proof" });
+    }
     // Use the 43-char SPKI thumbprint, not the raw PEM, so the key always fits relay_dpop_proofs.thumbprint (varchar(128)).
     const consumed = yield* proofReplay.consume({
       thumbprint: `host-request:${thumbprint}`,
       jti: verified.jti,
       iat: verified.iat,
-      expiresAt: DateTime.makeUnsafe(verified.exp * 1_000),
+      expiresAt: replayExpiresAt.value,
     });
     if (!consumed) return yield* new HostRequestInvalid({ reason: "invalid_proof" });
     return verified;
@@ -584,9 +623,14 @@ const make = Effect.gen(function* () {
     return expired ?? (yield* store.get(row.requestId)) ?? row;
   });
 
-  /** A linked request may hand out another challenge only while its link is still active. */
+  /** A linked request may hand out another challenge only while its original link incarnation is still active. */
   const canRelink = Effect.fnUntraced(function* (row: HostRequestRow, now: string) {
-    if (row.status !== "linked" || row.approverUserId === null || row.expiresAt <= now) {
+    if (
+      row.status !== "linked" ||
+      row.recoveryRevokedAt !== null ||
+      row.approverUserId === null ||
+      row.expiresAt <= now
+    ) {
       return false;
     }
     const link = yield* links
@@ -667,6 +711,7 @@ const make = Effect.gen(function* () {
         lastSeenAt: now,
         expiresAt: DateTime.formatIso(DateTime.add(createdAt, REQUEST_LIFETIME)),
         decidedAt: null,
+        recoveryRevokedAt: null,
       };
       const outcome = yield* store.createOrReplace({
         row: candidate,
@@ -783,7 +828,19 @@ const make = Effect.gen(function* () {
             managedTunnelsEnabled: row.managedTunnelsEnabled,
           },
           ...(isRelink
-            ? { requireActiveKey: true }
+            ? {
+                requireActiveKey: true,
+                recoveryHostRequestId: row.requestId,
+                // Confirm the original link incarnation's recovery is still unrevoked inside the commit transaction.
+                beforeCommit: nowIso.pipe(
+                  Effect.flatMap((currentNow) =>
+                    store.hasUnrevokedRecovery({
+                      requestId: row.requestId,
+                      now: currentNow,
+                    }),
+                  ),
+                ),
+              }
             : {
                 // Commit approved -> linked inside the link/credential transaction so a racing undo or expiry aborts before persisting anything.
                 beforeCommit: Effect.gen(function* () {

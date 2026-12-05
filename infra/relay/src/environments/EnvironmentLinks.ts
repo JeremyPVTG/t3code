@@ -4,6 +4,7 @@ import type {
   RelayEnvironmentLinkRequest,
   RelayManagedEndpoint,
 } from "@t3tools/contracts/relay";
+import { hostKeyThumbprint } from "@t3tools/shared/hostRequest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -12,7 +13,7 @@ import * as Schema from "effect/Schema";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 
 import * as RelayDb from "../db.ts";
-import { relayEnvironmentLinks } from "../persistence/schema.ts";
+import { relayEnvironmentLinks, relayHostRequests } from "../persistence/schema.ts";
 
 export interface RelayLinkedEnvironmentRecord extends RelayClientEnvironmentRecord {
   readonly environmentPublicKey: string;
@@ -233,6 +234,7 @@ const make = Effect.gen(function* () {
                     eq(relayEnvironmentLinks.userId, input.userId),
                     eq(relayEnvironmentLinks.environmentId, environmentId),
                     eq(relayEnvironmentLinks.environmentPublicKey, proof.environmentPublicKey),
+                    eq(relayEnvironmentLinks.managedTunnelsEnabled, request.managedTunnelsEnabled),
                     isNull(relayEnvironmentLinks.revokedAt),
                   ),
                 )
@@ -284,6 +286,25 @@ const make = Effect.gen(function* () {
                   eq(relayEnvironmentLinks.environmentPublicKey, proof.environmentPublicKey),
                   ne(relayEnvironmentLinks.userId, input.userId),
                   isNull(relayEnvironmentLinks.revokedAt),
+                ),
+              );
+            // Any non-recovery link creates a new link incarnation, so prior linked host requests
+            // for this environment (same account or displaced account) can no longer recover into it.
+            const thumbprint = hostKeyThumbprint(proof.environmentPublicKey);
+            yield* db
+              .update(relayHostRequests)
+              .set({ recoveryRevokedAt: now })
+              .where(
+                and(
+                  eq(relayHostRequests.environmentId, environmentId),
+                  eq(relayHostRequests.status, "linked"),
+                  isNull(relayHostRequests.recoveryRevokedAt),
+                  thumbprint === null
+                    ? eq(relayHostRequests.approverUserId, input.userId)
+                    : or(
+                        eq(relayHostRequests.approverUserId, input.userId),
+                        eq(relayHostRequests.hostKeyThumbprint, thumbprint),
+                      ),
                 ),
               );
             return true;
@@ -549,20 +570,41 @@ const make = Effect.gen(function* () {
         "relay.environment_id": input.environmentId,
       });
       const revokedAt = DateTime.formatIso(yield* DateTime.now);
-      const rows = yield* db
-        .update(relayEnvironmentLinks)
-        .set({
-          revokedAt,
-          updatedAt: revokedAt,
-        })
-        .where(
-          and(
-            eq(relayEnvironmentLinks.userId, input.userId),
-            eq(relayEnvironmentLinks.environmentId, input.environmentId),
-            isNull(relayEnvironmentLinks.revokedAt),
-          ),
+      const revoked = yield* db.$client
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* db
+              .update(relayEnvironmentLinks)
+              .set({
+                revokedAt,
+                updatedAt: revokedAt,
+              })
+              .where(
+                and(
+                  eq(relayEnvironmentLinks.userId, input.userId),
+                  eq(relayEnvironmentLinks.environmentId, input.environmentId),
+                  isNull(relayEnvironmentLinks.revokedAt),
+                ),
+              )
+              .returning({ environmentId: relayEnvironmentLinks.environmentId });
+            if (rows.length > 0) {
+              // Revoking a link ends recovery on every host request that linked it, so a later
+              // re-link of the same environment and key cannot be overwritten by an older approval.
+              yield* db
+                .update(relayHostRequests)
+                .set({ recoveryRevokedAt: revokedAt })
+                .where(
+                  and(
+                    eq(relayHostRequests.approverUserId, input.userId),
+                    eq(relayHostRequests.environmentId, input.environmentId),
+                    eq(relayHostRequests.status, "linked"),
+                    isNull(relayHostRequests.recoveryRevokedAt),
+                  ),
+                );
+            }
+            return rows.length > 0;
+          }),
         )
-        .returning({ environmentId: relayEnvironmentLinks.environmentId })
         .pipe(
           Effect.mapError(
             (cause) =>
@@ -573,7 +615,7 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-      return rows.length > 0;
+      return revoked;
     }),
   });
 });

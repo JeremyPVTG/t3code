@@ -97,6 +97,8 @@ export class EnvironmentLinker extends Context.Service<
       readonly request: RelayEnvironmentLinkRequest;
       /** Recovery relink: require an existing active link with the same key inside the commit transaction. */
       readonly requireActiveKey?: boolean;
+      /** Host request id for recovery relinks; checked alongside the active link before tunnel mutations. */
+      readonly recoveryHostRequestId?: string;
       /** Runs inside the link/credential transaction; returning false aborts the commit and cleans up any newly provisioned tunnel. */
       readonly beforeCommit?: Effect.Effect<boolean, CommitError>;
     }) => Effect.Effect<
@@ -370,11 +372,52 @@ const make = Effect.gen(function* () {
           );
       }
       const provisioned = input.request.managedTunnelsEnabled
-        ? yield* managedEndpointProvider.provision({
-            userId: input.userId,
-            environmentId: verified.environmentId,
-            origin: verified.origin,
-          })
+        ? yield* managedEndpointProvider
+            .provision({
+              userId: input.userId,
+              environmentId: verified.environmentId,
+              origin: verified.origin,
+              ...(input.requireActiveKey === true
+                ? {
+                    requireActiveLink: {
+                      environmentPublicKey: verified.environmentPublicKey,
+                      managedTunnelsEnabled: input.request.managedTunnelsEnabled,
+                      ...(input.recoveryHostRequestId === undefined
+                        ? {}
+                        : { hostRequestId: input.recoveryHostRequestId }),
+                    },
+                  }
+                : {}),
+            })
+            .pipe(
+              Effect.catchTags({
+                ManagedEndpointProvisioningFailed: Effect.fnUntraced(function* (error) {
+                  if (error.reason === "inactive-link") {
+                    return yield* new EnvironmentLinkCommitAborted({
+                      userId: input.userId,
+                      environmentId: verified.environmentId,
+                    });
+                  }
+                  if (input.requireActiveKey === true && error.reason === "claim-lost") {
+                    const current = yield* links.getForUser({
+                      userId: input.userId,
+                      environmentId: verified.environmentId,
+                    });
+                    const stillAllowed =
+                      current !== null &&
+                      current.environmentPublicKey === verified.environmentPublicKey &&
+                      (input.beforeCommit === undefined ? true : yield* input.beforeCommit);
+                    if (!stillAllowed) {
+                      return yield* new EnvironmentLinkCommitAborted({
+                        userId: input.userId,
+                        environmentId: verified.environmentId,
+                      });
+                    }
+                  }
+                  return yield* error;
+                }),
+              }),
+            )
         : null;
       const endpoint = provisioned?.endpoint ?? verified.endpoint;
       // Only advertised managed endpoints need secure URLs; publish-only links route out of band.
@@ -397,15 +440,9 @@ const make = Effect.gen(function* () {
       const environmentCredential = yield* transactions
         .withTransaction(
           Effect.gen(function* () {
-            if (input.beforeCommit !== undefined) {
-              const allowed = yield* input.beforeCommit;
-              if (!allowed) {
-                return yield* new EnvironmentLinkCommitAborted({
-                  userId: input.userId,
-                  environmentId: verified.environmentId,
-                });
-              }
-            }
+            // Upsert links before `beforeCommit` so every transaction obeys strict lock order
+            // (`links` -> `host_requests` -> `allocations`) and non-recovery upserts only revoke
+            // older already-linked requests before `beforeCommit` transitions the new one.
             yield* links
               .upsert({
                 ...input,
@@ -422,6 +459,15 @@ const make = Effect.gen(function* () {
                     }),
                 }),
               );
+            if (input.beforeCommit !== undefined) {
+              const allowed = yield* input.beforeCommit;
+              if (!allowed) {
+                return yield* new EnvironmentLinkCommitAborted({
+                  userId: input.userId,
+                  environmentId: verified.environmentId,
+                });
+              }
+            }
             if (provisionedAllocation !== null) {
               const confirmed =
                 yield* managedEndpointProvider.confirmProvisioned(provisionedAllocation);
