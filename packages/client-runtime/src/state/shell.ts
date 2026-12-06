@@ -35,6 +35,7 @@ import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
+import { hasWatchedShellThreads, notifyShellThreadsAppeared } from "./shellThreadPresence.ts";
 import { subscribeDynamicWithSession, subscriptionRetryDelay } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
@@ -448,6 +449,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     let receivedAuthoritativeSnapshot = false;
     let snapshotRequired = false;
     let deltas: Array<ShellStreamEvent> = [];
+    let removedInBatch: Set<ThreadId> | undefined;
     const receivedAtMs = yield* Clock.currentTimeMillis;
     const flushDeltas = () => {
       if (deltas.length > 0 && Option.isSome(next.snapshot)) {
@@ -459,6 +461,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             case "thread.removed":
               removedAt ??= new Map(next.removedAt);
               removedAt.set(delta.threadId, delta.sequence);
+              removedInBatch ??= new Set();
+              removedInBatch.add(delta.threadId);
               break;
             case "thread.updated":
               // Replayed catch-up deltas may predate a backward host clock correction.
@@ -591,6 +595,18 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     }
     yield* SubscriptionRef.set(state, next);
     if (next.snapshot !== initial.snapshot && Option.isSome(next.snapshot)) {
+      if (hasWatchedShellThreads(supervisor)) {
+        const nextThreads = next.snapshot.value.threads;
+        const previousThreads = Option.getOrUndefined(initial.snapshot)?.threads;
+        notifyShellThreadsAppeared(supervisor, (threadId) => {
+          if (!nextThreads.some((thread) => thread.id === threadId)) return false;
+          if (removedInBatch?.has(threadId) === true) return true;
+          return (
+            previousThreads !== undefined &&
+            !previousThreads.some((thread) => thread.id === threadId)
+          );
+        });
+      }
       yield* Queue.offer(persistence, next.snapshot.value);
     }
   });
