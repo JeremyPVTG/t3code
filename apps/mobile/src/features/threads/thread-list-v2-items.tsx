@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Dialog from "../../components/ui/Dialog";
 import type { ThreadRowProviderInstance } from "./thread-provider-instance";
 import {
+  THREAD_LIST_V2_FOLDER_ROW_CONTENT_CLASS_NAME,
   THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME,
   THREAD_LIST_V2_ROW_DIVIDERS,
   selectedThreadRowColors,
@@ -1950,7 +1951,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         ) : (
           <View>
             <View
-              className={inFolder ? "pl-[46px] pr-5 py-2.5" : THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME}
+              className={
+                inFolder
+                  ? THREAD_LIST_V2_FOLDER_ROW_CONTENT_CLASS_NAME
+                  : THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME
+              }
             >
               {fadedCardContent}
             </View>

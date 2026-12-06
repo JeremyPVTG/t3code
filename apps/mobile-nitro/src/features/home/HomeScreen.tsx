@@ -1000,7 +1000,10 @@ function ChatsContent() {
     threads.some((thread) => thread.archivedAt === null) ||
     allPendingTasks.length > 0 ||
     layout.settledCount > 0 ||
-    (layout.projectFolders?.length ?? 0) > 0;
+    (boringSidebarEnabled &&
+      (projects.some((project) => project.pinnedAt != null && project.archivedAt == null) ||
+        projectScope !== null ||
+        (layout.projectFolders?.length ?? 0) > 0));
   const preferredFolderProjectRef = useMemo(() => {
     if (selectedThreadKey === null) return null;
     const thread = threads.find(
