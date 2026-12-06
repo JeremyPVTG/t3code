@@ -1091,10 +1091,16 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           ),
         );
 
-    const completionMarker =
-      input.requestCompletionMarker === true
-        ? Stream.make({ kind: "synchronized" as const })
-        : Stream.empty;
+    // The marker shares the initial chunk, so RPC sends it without waiting for an Ack.
+    const initialThenLive = (
+      items: ReadonlyArray<OrchestrationV2ThreadStreamItem>,
+      liveAfterSequence: number,
+    ) =>
+      rpcInitialItems(
+        input.requestCompletionMarker === true
+          ? [...items, { kind: "synchronized" as const }]
+          : items,
+      ).pipe(Stream.concat(eventStreamFrom(liveAfterSequence)), withLiveDedupe);
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
       const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
@@ -1132,11 +1138,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
             };
           })();
-      return rpcInitialItems([snapshotItem]).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(snapshotSequence)),
-        withLiveDedupe,
-      );
+      return initialThenLive([snapshotItem], snapshotSequence);
     });
 
     // Subscribe before reading persisted events to retain concurrent publishes; clients dedupe overlap by sequence.
@@ -1238,16 +1240,14 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       if (plan.mode === "snapshot") {
         return yield* snapshotThenLive();
       }
-      return rpcInitialItems(replay).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(highWater)),
-        withLiveDedupe,
-      );
+      return initialThenLive(replay, highWater);
     }
 
     return yield* snapshotThenLive();
   },
 );
+
+const SHELL_EVENT_BATCH_SIZE = 512;
 
 export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subscribeShell")(
   function* (input: {
@@ -1377,7 +1377,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
 
     const toShellStream = <E, R>(stream: Stream.Stream<ShellApplicationEvent, E, R>) =>
       stream.pipe(
-        Stream.groupedWithin(512, Duration.millis(50)),
+        Stream.groupedWithin(SHELL_EVENT_BATCH_SIZE, Duration.millis(50)),
         Stream.mapEffect((events) => projectShellItems(Array.from(events))),
         Stream.flatMap(Stream.fromIterable),
         skipUnchangedThreadShells,
@@ -1488,7 +1488,8 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         startImmediately: true,
       });
       subagentThreadIds = new Set(yield* threadManagement.listActiveSubagentThreadIds());
-      let tail = completionThenLive(highWater);
+      const live = liveFrom(highWater);
+      let tail = Stream.concat(completionMarker, live);
       if (input.afterSequence < highWater) {
         // Read before replying: the range is budgeted above, and a prune pass during the read
         // publishes its boundary first, so the recheck below catches deleted rows.
@@ -1505,10 +1506,16 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           yield* Fiber.interrupt(projectMetadata);
           return yield* fromSnapshot;
         }
-        tail = Stream.concat(
-          toShellStream(Stream.fromIterable(replayed.map(toShellApplicationEvent))),
-          tail,
-        );
+        const replay = toShellStream(Stream.fromIterable(replayed.map(toShellApplicationEvent)));
+        // A one-batch replay shares a chunk with its marker, so RPC sends both without an Ack wait.
+        tail =
+          input.requestCompletionMarker === true && replayed.length <= SHELL_EVENT_BATCH_SIZE
+            ? replay.pipe(
+                Stream.concat(completionMarker),
+                Stream.rechunk(SHELL_EVENT_BATCH_SIZE + 1),
+                Stream.concat(live),
+              )
+            : Stream.concat(replay, tail);
       }
       const loaded = yield* Fiber.join(projectMetadata);
       return composeShellStreamWithEnrichment({
