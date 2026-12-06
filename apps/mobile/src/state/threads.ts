@@ -13,6 +13,7 @@ import {
 import { createSteadyShellAtoms } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { useEffect } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -51,18 +52,47 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   snapshotAtom: threadEnvironment.snapshotAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
 });
+/** Counts the app's returns from the background; `App.tsx` adds them. */
+export const foregroundReturnsAtom = Atom.make(0).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile-foreground-returns"),
+);
+const threadListsOnScreenAtom = Atom.make(0).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile-thread-lists-on-screen"),
+);
 const steadyShells = createSteadyShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   snapshotAtom: threadEnvironment.snapshotAtom,
   shellStateAtom: environmentShell.stateValueAtom,
   rowActionsAtom: threadEnvironment.rowActionsAtom,
   connectionStateAtom: environmentCatalog.stateAtom,
+  foregroundAtom: foregroundReturnsAtom,
+  onScreenAtom: Atom.make((get) => get(threadListsOnScreenAtom) > 0),
 });
 /**
- * The threads that lists arrange. Rows wait while their environment synchronizes, so a list
- * changes once when environments connect, not once per environment.
+ * The threads that lists arrange. After the app returns or an environment reconnects, rows
+ * wait so that a list changes once, not once per environment.
  */
 export const steadyShellsHoldingAtom = steadyShells.holdingAtom;
+
+/** Shows every environment's latest rows now, for a user who asks for them. */
+export function showLatestThreadRows() {
+  appAtomRegistry.update(steadyShells.latestRequestsAtom, (count) => count + 1);
+}
+
+/**
+ * Marks a thread list on screen. While none is, rows show as they come, so a list the user
+ * returns to shows the latest rows.
+ */
+export function useThreadListOnScreen(visible: boolean) {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the row hold, which lives outside React, whether a list shows the rows
+  useEffect(() => {
+    if (!visible) return;
+    appAtomRegistry.update(threadListsOnScreenAtom, (count) => count + 1);
+    return () => appAtomRegistry.update(threadListsOnScreenAtom, (count) => count - 1);
+  }, [visible]);
+}
 const steadyNavigationShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   connectionPhaseAtom: environmentPresentations.connectionPhaseAtom,

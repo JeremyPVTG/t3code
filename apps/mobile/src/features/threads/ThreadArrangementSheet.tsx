@@ -19,7 +19,11 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { deriveThreadArrangementSizing } from "../../lib/layout";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
-import { steadyNavigationThreadShellsAtom, steadyShellsHoldingAtom } from "../../state/threads";
+import {
+  showLatestThreadRows,
+  steadyNavigationThreadShellsAtom,
+  steadyShellsHoldingAtom,
+} from "../../state/threads";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   showMoreOlderSettled,
@@ -192,6 +196,10 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
   const holdingRows = useAtomValue(steadyShellsHoldingAtom);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves plan from the server's rows, so the sheet asks the row hold, which lives outside React, for any it keeps back
+  useEffect(() => {
+    if (holdingRows) showLatestThreadRows();
+  }, [holdingRows]);
   const { moveThread } = useThreadListActions();
   const { workingShelfEnabled } = useThreadListV2ShelfPreferences();
   const now = useThreadListNow(threads);

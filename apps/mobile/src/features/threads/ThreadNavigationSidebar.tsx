@@ -31,8 +31,10 @@ import { useBarInset } from "../../components/ui/useBarInset";
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useProjects } from "../../state/entities";
 import {
+  showLatestThreadRows,
   steadyLiveNavigationThreadShellsAtom,
   steadyNavigationThreadShellsAtom,
+  useThreadListOnScreen,
 } from "../../state/threads";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
 import { useThreadListNow } from "./use-thread-list-now";
@@ -158,11 +160,13 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const workspace = useWorkspaceTabControls();
   const listRef = useRef<LegendListRef>(null);
   const projects = useProjects();
+  const tabActive = use(NativeWorkspaceTabActivityContext)?.active ?? true;
+  useThreadListOnScreen(tabActive);
   const threads = useAtomValueWhileVisible(
     props.searchQuery.trim().length > 0
       ? steadyLiveNavigationThreadShellsAtom
       : steadyNavigationThreadShellsAtom,
-    use(NativeWorkspaceTabActivityContext)?.active ?? true,
+    tabActive,
   );
   const selectedThreadKey = useSidebarRowThreadKey(props.selectedThreadKey);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
@@ -407,6 +411,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       requestThreadMessageJump(scopedThreadKey(thread.environmentId, thread.id), messageId);
     }
     searchHistory.remember(searchQuery);
+    // The sidebar stays on screen, so opening a thread is when it catches up.
+    showLatestThreadRows();
     onSelectThread(thread);
     openSwipeableRef.current?.close();
   };
