@@ -248,7 +248,19 @@ function makeAllocations(calls: AllocationCall[] = []) {
     reserve: (input) =>
       Effect.sync(() => {
         calls.push({ operation: "reserve", input });
-        const allocation = allocations.get(allocationKey(input)) ?? {
+        const existing = allocations.get(allocationKey(input));
+        if (input.expectedAllocation !== undefined) {
+          if (
+            existing === undefined ||
+            existing.generation !== input.expectedAllocation.generation ||
+            existing.tunnelId !== input.expectedAllocation.tunnelId
+          ) {
+            return null;
+          }
+          mutate(allocationKey(input), (current) => current);
+          return allocations.get(allocationKey(input)) ?? null;
+        }
+        const allocation = existing ?? {
           ...input,
           tunnelId: null,
           dnsRecordId: null,

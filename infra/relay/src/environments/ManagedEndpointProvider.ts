@@ -180,6 +180,8 @@ export class ManagedEndpointProvider extends Context.Service<
       readonly deferOriginUpdate?: boolean;
       /** Guard tunnel reservation and Cloudflare mutations against concurrent unlink/key replacement. */
       readonly requireActiveLink?: ManagedEndpointAllocations.ManagedEndpointActiveLinkRequirement;
+      /** Fence post-commit repair to this exact allocation snapshot so a superseding relink cannot be overwritten. */
+      readonly expectedAllocation?: ManagedEndpointAllocations.ManagedEndpointExpectedAllocation;
     }) => Effect.Effect<ManagedEndpointProvisioningResult, ManagedEndpointProviderError>;
     readonly reconcileOrigin: (input: {
       readonly userId: string;
@@ -807,19 +809,21 @@ const make = Effect.gen(function* () {
         allocation.readyAt === null ||
         allocation.tunnelReleasedAt !== null
       ) {
+        if (input.expectedGeneration !== undefined) {
+          // Fenced callers must not fall into repair provisioning when a replacement tunnel,
+          // release, or unlink already changed or removed the allocation row.
+          return yield* new ManagedEndpointProvisioningFailed({
+            ...input,
+            stage: "sync-origin",
+            reason: "claim-lost",
+          });
+        }
         return "recovery_required";
       }
-      const originMatches =
-        allocation.origin?.localHttpHost === input.origin.localHttpHost &&
-        allocation.origin.localHttpPort === input.origin.localHttpPort;
       if (
         input.expectedGeneration !== undefined &&
-        allocation.generation !== input.expectedGeneration &&
-        !originMatches
+        allocation.generation !== input.expectedGeneration
       ) {
-        // Another mutation bumped generation while recorded origin still differs (e.g. a newer
-        // relink or recovery registration): fail with `claim-lost` instead of reporting `"ready"`
-        // on the wrong port or clobbering a newer relink.
         return yield* new ManagedEndpointProvisioningFailed({
           ...input,
           stage: "sync-origin",
@@ -869,6 +873,7 @@ const make = Effect.gen(function* () {
       }
       const originService = formatOriginService(input.origin);
       if (
+        input.expectedGeneration === undefined &&
         allocation.origin?.localHttpHost === input.origin.localHttpHost &&
         allocation.origin.localHttpPort === input.origin.localHttpPort
       ) {
@@ -1365,6 +1370,9 @@ const make = Effect.gen(function* () {
           ...(input.requireActiveLink === undefined
             ? {}
             : { requireActiveLink: input.requireActiveLink }),
+          ...(input.expectedAllocation === undefined
+            ? {}
+            : { expectedAllocation: input.expectedAllocation }),
         })
         .pipe(
           Effect.mapError(
@@ -1386,7 +1394,7 @@ const make = Effect.gen(function* () {
                 userId: input.userId,
                 environmentId: input.environmentId,
                 stage: "reserve-allocation",
-                reason: "inactive-link",
+                reason: input.expectedAllocation !== undefined ? "claim-lost" : "inactive-link",
                 hostname: requestedHostname,
                 tunnelName: requestedTunnelName,
               }),

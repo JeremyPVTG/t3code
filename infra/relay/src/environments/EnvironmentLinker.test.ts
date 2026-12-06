@@ -416,6 +416,8 @@ describe("EnvironmentLinker", () => {
       let originPendingResult = false;
       let reconcileMode: "ready" | "fail" | "recovery_required" = "ready";
       let seenActiveLinkRequirement: unknown = undefined;
+      let seenExpectedAllocation: unknown = undefined;
+      let failSecondConfirm = false;
       return Effect.gen(function* () {
         const linker = yield* EnvironmentLinker.EnvironmentLinker;
         const { request } = yield* makeRequest;
@@ -531,7 +533,9 @@ describe("EnvironmentLinker", () => {
 
         reconcileMode = "recovery_required";
         seenActiveLinkRequirement = undefined;
+        seenExpectedAllocation = undefined;
         events.length = 0;
+        const genBeforeRepair = nextGeneration;
         const repairedDeferred = yield* linker.link({
           userId: "user_123",
           request: { ...request, managedTunnelsEnabled: true },
@@ -542,9 +546,34 @@ describe("EnvironmentLinker", () => {
           environmentPublicKey: environmentKeyPair.publicKey.trim(),
           managedTunnelsEnabled: true,
         });
+        expect(seenExpectedAllocation).toEqual({
+          tunnelId: `fresh-tunnel-${genBeforeRepair + 1}`,
+          generation: genBeforeRepair + 2,
+        });
+
+        // If a superseding relink advances generation before tx2, tx2 fails confirmation
+        // without calling `credentials.create` (protecting the newer relink's credential).
+        reconcileMode = "ready";
+        failSecondConfirm = true;
+        events.length = 0;
+        const supersededTx2 = yield* Effect.flip(
+          linker.link({
+            userId: "user_123",
+            request: { ...request, managedTunnelsEnabled: true },
+            beforeCommit: Effect.succeed(true),
+          }),
+        );
+        expect(supersededTx2).toMatchObject({
+          _tag: "ManagedEndpointProvisioningFailed",
+          stage: "confirm-allocation",
+          reason: "claim-lost",
+        });
+        expect(events).toEqual(["tx:commit", "reconcileOrigin"]);
+        failSecondConfirm = false;
 
         reconcileMode = "ready";
         reconcileCalls.length = 0;
+        confirmedGenerations.length = 0;
         events.length = 0;
         const committedDeferred = yield* linker.link({
           userId: "user_123",
@@ -558,6 +587,7 @@ describe("EnvironmentLinker", () => {
             expectedGeneration: nextGeneration + 1,
           },
         ]);
+        expect(confirmedGenerations).toEqual([nextGeneration, nextGeneration + 2]);
         expect(events).toEqual(["tx:commit", "reconcileOrigin", "credential:create", "tx:commit"]);
       }).pipe(
         Effect.provide(
@@ -597,6 +627,7 @@ describe("EnvironmentLinker", () => {
               }),
             provision: (input) => {
               seenActiveLinkRequirement = input.requireActiveLink;
+              seenExpectedAllocation = input.expectedAllocation;
               if (failProvisionInactive) {
                 return Effect.fail(
                   new ManagedEndpointProvider.ManagedEndpointProvisioningFailed({
@@ -642,6 +673,9 @@ describe("EnvironmentLinker", () => {
             confirmProvisioned: (allocation) =>
               Effect.sync(() => {
                 confirmedGenerations.push(allocation.generation);
+                if (failSecondConfirm && events.includes("reconcileOrigin")) {
+                  return false;
+                }
                 return confirmResult;
               }),
             deprovision: (input) =>

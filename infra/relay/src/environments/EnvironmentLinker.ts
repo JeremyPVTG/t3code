@@ -586,6 +586,7 @@ const make = Effect.gen(function* () {
               }),
             }),
           );
+        const confirmedGeneration = provisionedAllocation.generation + 1;
         // An existing ready tunnel's ingress was left untouched until commit succeeded; apply the
         // new origin now against the exact generation confirmed in the transaction above.
         const syncStatus = yield* mapPostCommitFailure(
@@ -595,27 +596,39 @@ const make = Effect.gen(function* () {
             tunnelId: provisionedAllocation.tunnelId,
             origin: verified.origin,
             endpoint: provisioned.endpoint,
-            expectedGeneration: provisionedAllocation.generation + 1,
+            expectedGeneration: confirmedGeneration,
             requireActiveLink: activeLinkGuard,
           }),
         );
         let repairedAllocation: ManagedEndpointProvider.ManagedEndpointProvisionedAllocation | null =
           null;
         if (syncStatus === "recovery_required") {
-          // Always require the committed key and managed mode so a concurrent unlink/replacement
-          // cannot be overwritten by a post-commit repair provision.
+          // Fence repair to the exact allocation snapshot confirmed in tx1 so a superseding relink
+          // cannot have its replacement tunnel overwritten before Cloudflare calls run.
           const repaired = yield* mapPostCommitFailure(
             managedEndpointProvider.provision({
               userId: input.userId,
               environmentId: verified.environmentId,
               origin: verified.origin,
               requireActiveLink: activeLinkGuard,
+              expectedAllocation: {
+                tunnelId: provisionedAllocation.tunnelId,
+                generation: confirmedGeneration,
+              },
             }),
           );
           finalEndpoint = repaired.endpoint;
           finalRuntime = repaired.runtime;
           repairedAllocation = repaired.allocation ?? null;
         }
+        // Fence credential rotation in tx2 to the exact allocation generation produced by
+        // `reconcileOrigin` (confirmedGeneration + 1) or repair `provision`, so an older paused
+        // relink cannot revoke a newer relink's credential.
+        const finalAllocationToConfirm: ManagedEndpointProvider.ManagedEndpointProvisionedAllocation =
+          repairedAllocation ?? {
+            ...provisionedAllocation,
+            generation: confirmedGeneration + 1,
+          };
         environmentCredential = yield* transactions
           .withTransaction(
             Effect.gen(function* () {
@@ -644,25 +657,23 @@ const make = Effect.gen(function* () {
                   });
                 }
               }
-              if (repairedAllocation !== null) {
-                const confirmed =
-                  yield* managedEndpointProvider.confirmProvisioned(repairedAllocation);
-                if (!confirmed) {
-                  return yield* new ManagedEndpointProvider.ManagedEndpointProvisioningFailed({
-                    userId: input.userId,
-                    environmentId: verified.environmentId,
-                    stage: "confirm-allocation",
-                    reason: "claim-lost",
-                    hostname: repairedAllocation.hostname,
-                    tunnelName: repairedAllocation.tunnelName,
-                    ...(repairedAllocation.tunnelId === null
-                      ? {}
-                      : { tunnelId: repairedAllocation.tunnelId }),
-                    ...(repairedAllocation.dnsRecordId === null
-                      ? {}
-                      : { dnsRecordId: repairedAllocation.dnsRecordId }),
-                  });
-                }
+              const confirmed =
+                yield* managedEndpointProvider.confirmProvisioned(finalAllocationToConfirm);
+              if (!confirmed) {
+                return yield* new ManagedEndpointProvider.ManagedEndpointProvisioningFailed({
+                  userId: input.userId,
+                  environmentId: verified.environmentId,
+                  stage: "confirm-allocation",
+                  reason: "claim-lost",
+                  hostname: finalAllocationToConfirm.hostname,
+                  tunnelName: finalAllocationToConfirm.tunnelName,
+                  ...(finalAllocationToConfirm.tunnelId === null
+                    ? {}
+                    : { tunnelId: finalAllocationToConfirm.tunnelId }),
+                  ...(finalAllocationToConfirm.dnsRecordId === null
+                    ? {}
+                    : { dnsRecordId: finalAllocationToConfirm.dnsRecordId }),
+                });
               }
               return yield* credentials.create({
                 environmentId: verified.environmentId,

@@ -96,10 +96,17 @@ export interface ManagedEndpointActiveLinkRequirement {
   readonly hostRequestId?: string;
 }
 
+export interface ManagedEndpointExpectedAllocation {
+  readonly tunnelId: string | null;
+  readonly generation: number;
+}
+
 interface ReserveManagedEndpointAllocationInput extends ManagedEndpointAllocationKey {
   readonly hostname: string;
   readonly tunnelName: string;
   readonly requireActiveLink?: ManagedEndpointActiveLinkRequirement;
+  /** Fence repair provisioning to an exact existing allocation snapshot so a superseding relink cannot be overwritten. */
+  readonly expectedAllocation?: ManagedEndpointExpectedAllocation;
 }
 
 interface RecordManagedEndpointTunnelInput extends ManagedEndpointAllocationKey {
@@ -322,28 +329,52 @@ const make = Effect.gen(function* () {
       input: ReserveManagedEndpointAllocationInput,
     ) {
       const now = DateTime.formatIso(yield* DateTime.now);
-      const insertRow = db
-        .insert(relayManagedEndpointAllocations)
-        .values({
-          userId: input.userId,
-          environmentId: input.environmentId,
-          hostname: input.hostname,
-          tunnelName: input.tunnelName,
-          createdAt: now,
-          updatedAt: now,
-        })
-        // Refreshing updatedAt makes a re-reserved row count toward the tunnel limit again.
-        .onConflictDoUpdate({
-          target: [
-            relayManagedEndpointAllocations.userId,
-            relayManagedEndpointAllocations.environmentId,
-          ],
-          set: { updatedAt: now },
-        })
-        .returning(allocationSelection);
+      const writeRow =
+        input.expectedAllocation !== undefined
+          ? db
+              .update(relayManagedEndpointAllocations)
+              .set({
+                updatedAt: now,
+                generation: sql`${relayManagedEndpointAllocations.generation} + 1`,
+              })
+              .where(
+                and(
+                  whereAllocation(input),
+                  eq(
+                    relayManagedEndpointAllocations.generation,
+                    input.expectedAllocation.generation,
+                  ),
+                  input.expectedAllocation.tunnelId === null
+                    ? isNull(relayManagedEndpointAllocations.tunnelId)
+                    : eq(
+                        relayManagedEndpointAllocations.tunnelId,
+                        input.expectedAllocation.tunnelId,
+                      ),
+                ),
+              )
+              .returning(allocationSelection)
+          : db
+              .insert(relayManagedEndpointAllocations)
+              .values({
+                userId: input.userId,
+                environmentId: input.environmentId,
+                hostname: input.hostname,
+                tunnelName: input.tunnelName,
+                createdAt: now,
+                updatedAt: now,
+              })
+              // Refreshing updatedAt makes a re-reserved row count toward the tunnel limit again.
+              .onConflictDoUpdate({
+                target: [
+                  relayManagedEndpointAllocations.userId,
+                  relayManagedEndpointAllocations.environmentId,
+                ],
+                set: { updatedAt: now },
+              })
+              .returning(allocationSelection);
       const inserted = yield* (
         input.requireActiveLink === undefined
-          ? insertRow
+          ? writeRow
           : db.$client.withTransaction(
               Effect.gen(function* () {
                 const active = yield* lockActiveLink({
@@ -352,7 +383,7 @@ const make = Effect.gen(function* () {
                   requireActiveLink: input.requireActiveLink!,
                 });
                 if (!active) return null;
-                return yield* insertRow;
+                return yield* writeRow;
               }),
             )
       ).pipe(
@@ -373,6 +404,9 @@ const make = Effect.gen(function* () {
 
       const allocation = inserted[0];
       if (allocation === undefined) {
+        if (input.expectedAllocation !== undefined) {
+          return null;
+        }
         return yield* new ManagedEndpointAllocationPersistenceError({
           operation: "reserve",
           stage: "resolve-reservation",
