@@ -6,6 +6,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import {
   presentPendingBackgroundWork,
   presentProviderGoal,
@@ -54,7 +55,11 @@ export function childInputNowItem(
     readonly childThreadInputs: ReadonlyArray<EnvironmentThreadShell>;
     readonly parentAwaitingUser: boolean;
     // A task delegated to a linked environment lives there, not where the parent runs.
-    readonly onOpenThread: (threadId: ThreadId, environmentId: EnvironmentId) => void;
+    readonly onOpenThread: (
+      threadId: ThreadId,
+      environmentId: EnvironmentId,
+      intent?: SideThreadOpenIntent,
+    ) => void;
   },
   resolve: MessageResolver = m,
 ): (ThreadNowItem & { readonly waitingLabel: string }) | null {
@@ -77,7 +82,10 @@ export function childInputNowItem(
       <Fragment key={child.id}>
         {index > 0 ? " " : null}
         <span className="whitespace-nowrap">
-          <InlineButton tone="muted" onClick={() => onOpenThread(child.id, child.environmentId)}>
+          <InlineButton
+            tone="muted"
+            onClick={() => onOpenThread(child.id, child.environmentId, "primary")}
+          >
             {child.title}
           </InlineButton>
           {index < childThreadInputs.length - 1 ? "," : null}
@@ -85,7 +93,7 @@ export function childInputNowItem(
       </Fragment>
     )),
     actions: (
-      <InlineButton onClick={() => onOpenThread(first.id, first.environmentId)}>
+      <InlineButton onClick={() => onOpenThread(first.id, first.environmentId, "primary")}>
         {first.hasPendingApprovals ? <T>Open approval</T> : <T>Open question</T>}
       </InlineButton>
     ),
@@ -204,7 +212,11 @@ export function backgroundWorkNowItem(
     readonly stopDisabled: boolean;
     readonly stopping: boolean;
     readonly onStop: () => Promise<void>;
-    readonly onOpenThread: (threadId: ThreadId) => void;
+    readonly onOpenThread: (
+      threadId: ThreadId,
+      environmentId?: EnvironmentId,
+      intent?: SideThreadOpenIntent,
+    ) => void;
   },
   resolve: MessageResolver = m,
 ): ThreadNowItem | null {

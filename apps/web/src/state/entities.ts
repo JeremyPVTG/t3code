@@ -489,6 +489,56 @@ export function useThreadRelationshipShells(
   return useAtomValue(relationshipShellsAtomFamily(threadKey(ref)));
 }
 
+/** Retains every loaded shell sharing this thread's lineage root plus immediate relations. */
+export function selectThreadFamilyShells(
+  threadId: ThreadId,
+  projection: Pick<ThreadStructure, "thread" | "subagents" | "contextTransfers"> | null,
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  const immediate = selectThreadRelationshipShells(threadId, projection, threads);
+  const current = projection?.thread ?? threads.find((thread) => thread.id === threadId) ?? null;
+  const rootThreadId = current?.lineage.rootThreadId ?? threadId;
+  const seen = new Set<ThreadId>(immediate.map((thread) => thread.id));
+  const result = [...immediate];
+  for (const thread of threads) {
+    if (seen.has(thread.id)) continue;
+    if (thread.lineage.rootThreadId === rootThreadId) {
+      seen.add(thread.id);
+      result.push(thread);
+    }
+  }
+  return result;
+}
+
+const familyShellsAtomFamily = Atom.family((key: string) => {
+  const ref = parseThreadKey(key);
+  let previous: ReadonlyArray<OrchestrationV2ThreadShell> = [];
+  return Atom.make((get) => {
+    const next = selectThreadFamilyShells(
+      ref.threadId,
+      get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
+      get(environmentThreadShells.environmentThreadsAtom(ref.environmentId)),
+    ).map(
+      (thread) =>
+        get(
+          environmentThreadShells.quietThreadShellAtom({
+            environmentId: ref.environmentId,
+            threadId: thread.id,
+          }),
+        )?.source ?? thread,
+    );
+    if (arrayElementsEqual(previous, next)) return previous;
+    previous = next;
+    return next;
+  }).pipe(Atom.withLabel(`web-thread-family-shells:${key}`));
+});
+
+export function useThreadFamilyShells(
+  ref: ScopedThreadRef,
+): ReadonlyArray<OrchestrationV2ThreadShell> {
+  return useAtomValue(familyShellsAtomFamily(threadKey(ref)));
+}
+
 const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
   return Atom.make((get) => {

@@ -1489,14 +1489,21 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       other: part`${n} subagents running`,
     },
   )}`;
+  const openSubagentsPanel = () => {
+    useRightPanelStore.getState().open(threadRef, "subagents");
+    if (!props.isRouteThread) onThreadActivate(threadRef);
+  };
   const subagentsBadge =
     runningSubagents > 0 ? (
       <SharedTooltipTrigger
         render={
-          <span
-            role="img"
+          <InlineButton
             aria-label={subagentsLabel}
-            className="inline-flex shrink-0 items-center gap-1 text-secondary-label text-xs"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              openSubagentsPanel();
+            }}
           />
         }
         side="top"

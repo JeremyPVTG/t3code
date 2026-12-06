@@ -6,10 +6,16 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  isOrchestrationV2WorkActive,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
-import { T, useGT } from "gt-react";
-import { Trash2Icon, XIcon } from "lucide-react";
+import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
+import * as DateTime from "effect/DateTime";
+import { T, useGT, useMessages } from "gt-react";
+import { ArrowLeftIcon, ArrowUpRightIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useClosedViewStore } from "../../closedViewStore";
@@ -26,6 +32,7 @@ import {
   useRightPanelStore,
 } from "../../rightPanelStore";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
+import { useEnvironmentProviders } from "../../state/environments";
 import { useEnvironmentScope } from "../../state/session";
 import { useEnvironmentShellStatus } from "../../state/shell";
 import { threadEnvironment, useEnvironmentThread } from "../../state/threads";
@@ -37,15 +44,17 @@ import { useOpenThreadFamily } from "../ThreadRouteView";
 import { useAtomCommand } from "../../state/use-atom-command";
 import ChatView from "../ChatView";
 import { Button } from "../ui/button";
+import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
+import { AgentElapsed } from "./AgentElapsed";
 import { BackgroundThreadContext } from "./backgroundThread";
+import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 /**
  * A side chat or a subagent as a tab: the thread's own chat, which decides its bottom, the
- * composer or the read-only bar, as it does on the main screen. The tab names it and closes it,
- * so only a side chat, which has actions of its own, gets a header.
+ * composer or the read-only bar, as it does on the main screen.
  */
 export default function SideThreadPane(props: {
   /** The thread whose panel shows the tab. */
@@ -53,10 +62,13 @@ export default function SideThreadPane(props: {
   readonly surface: ThreadSurface;
   readonly parentPanel: SideChatParentPanel;
   readonly onClose: () => void;
+  readonly onBackToSubagents?: (() => void) | undefined;
+  readonly onOpenInMainView?: (() => void) | undefined;
 }) {
   const { parentRef, surface } = props;
   const { threadId } = surface;
   const gt = useGT();
+  const m = useMessages();
   const threadRef = scopeThreadRef(parentRef.environmentId, threadId);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the parent panel as host in the panel store, and closes this side chat's find with its pane
   useEffect(() => {
@@ -88,14 +100,18 @@ export default function SideThreadPane(props: {
     draftThreadExists: false,
   });
   const projection = useQuietThreadProjection(threadRef)?.projection;
+  const parentProjection = useQuietThreadProjection(parentRef)?.projection;
+  const providers = useEnvironmentProviders().get(parentRef.environmentId);
   const thread = shell ?? projection?.thread ?? null;
   // A tab opens for side chats and subagents only, so an unloaded one is still one of them.
   const kind = sideThreadKindOf(thread) ?? "subagent";
   const isSideChat = kind === "side-chat";
   const canOperate = useEnvironmentScope(parentRef.environmentId, AuthOrchestrationOperateScope);
   const deleteThread = useAtomCommand(threadEnvironment.delete, { reportFailure: false });
+  const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn, { reportFailure: false });
   const confirmThreadDelete = useClientSettings((settings) => settings.confirmThreadDelete);
   const [deleting, setDeleting] = useState(false);
+  const [stopping, setStopping] = useState(false);
   // Closing an unused side chat deletes it, which would leave the link unreadable.
   const canAddToChat = shell !== null && shell.latestUserMessageAt !== null;
   const addToChat = () => {
@@ -143,6 +159,84 @@ export default function SideThreadPane(props: {
       });
     }
   };
+
+  const matchedSubagent = isSideChat
+    ? undefined
+    : parentProjection?.subagents.findLast((agent) => agent.childThreadId === threadId);
+  const rawShell = shell?.source ?? null;
+  const subagentStatus =
+    rawShell?.activityRunStatus ??
+    (rawShell?.status === "queued" ? "pending" : undefined) ??
+    matchedSubagent?.status ??
+    rawShell?.status ??
+    null;
+  const subagentRunning =
+    subagentStatus === "running" ||
+    subagentStatus === "pending" ||
+    subagentStatus === "waiting" ||
+    subagentStatus === "preparing" ||
+    subagentStatus === "starting" ||
+    subagentStatus === "queued";
+  const subagentProviderInstanceId =
+    thread?.modelSelection.instanceId ?? matchedSubagent?.providerInstanceId;
+  const subagentProvider = providers?.find(
+    (entry) => entry.instanceId === subagentProviderInstanceId,
+  );
+  const subagentDriver = subagentProvider?.driver ?? matchedSubagent?.driver;
+  const canStopSubagent =
+    !isSideChat &&
+    canOperate &&
+    subagentRunning &&
+    (kind === "subagent" ||
+      (matchedSubagent !== undefined &&
+        matchedSubagent.origin === "provider_native" &&
+        matchedSubagent.driver === "claudeAgent" &&
+        matchedSubagent.runId !== null &&
+        matchedSubagent.nativeTaskRef?.strength === "strong" &&
+        matchedSubagent.nativeTaskRef.nativeId !== null &&
+        isOrchestrationV2WorkActive(matchedSubagent.status)));
+
+  const stopSubagent = async () => {
+    if (!canStopSubagent || stopping) return;
+    setStopping(true);
+    const result = await interruptTurn({
+      environmentId: parentRef.environmentId,
+      input:
+        kind === "provider-subagent" && matchedSubagent !== undefined
+          ? { threadId: matchedSubagent.threadId, subagentId: matchedSubagent.id }
+          : { threadId },
+    });
+    setStopping(false);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      toastManager.add({ type: "error", title: gt`Could not stop subagent` });
+    }
+  };
+
+  const subagentTiming = (() => {
+    if (isSideChat) return null;
+    const startedAt = rawShell?.activityRunStartedAt
+      ? DateTime.formatIso(rawShell.activityRunStartedAt)
+      : matchedSubagent?.startedAt
+        ? DateTime.formatIso(matchedSubagent.startedAt)
+        : rawShell?.latestRunStartedAt
+          ? DateTime.formatIso(rawShell.latestRunStartedAt)
+          : null;
+    const completedAt = subagentRunning
+      ? null
+      : matchedSubagent?.completedAt
+        ? DateTime.formatIso(matchedSubagent.completedAt)
+        : rawShell?.latestRunCompletedAt
+          ? DateTime.formatIso(rawShell.latestRunCompletedAt)
+          : null;
+    if (startedAt === null) return null;
+    return {
+      status: subagentRunning ? ("running" as const) : ("completed" as const),
+      startedAt,
+      completedAt,
+    };
+  })();
+  const showSubagentElapsed =
+    subagentTiming !== null && deriveSubagentElapsedMs(subagentTiming, 0) !== null;
 
   const title =
     thread === null
@@ -198,7 +292,98 @@ export default function SideThreadPane(props: {
             <XIcon />
           </Button>
         </div>
-      ) : null}
+      ) : (
+        <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border/60 pr-1.5 pl-2">
+          {props.onBackToSubagents ? (
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  aria-label={gt`Back to subagents`}
+                  onClick={props.onBackToSubagents}
+                >
+                  <ArrowLeftIcon />
+                </Button>
+              }
+              label={gt`Back to subagents`}
+              side="bottom"
+            />
+          ) : null}
+          <ThreadRelationshipIcon
+            driver={subagentDriver}
+            provider={subagentProvider}
+            status={subagentStatus}
+          />
+          <h2 className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{title}</h2>
+          {subagentStatus !== null ? (
+            <span className="flex shrink-0 items-center gap-1 text-2xs tabular-nums text-muted-foreground">
+              <span
+                className={
+                  subagentRunning
+                    ? "text-info"
+                    : subagentStatus === "failed"
+                      ? "text-destructive"
+                      : undefined
+                }
+              >
+                {threadRelationshipStatusLabel(subagentStatus, m)}
+              </span>
+              {showSubagentElapsed && subagentTiming !== null ? (
+                <>
+                  <span aria-hidden>·</span>
+                  <AgentElapsed agent={subagentTiming} compact />
+                </>
+              ) : null}
+            </span>
+          ) : null}
+          {canStopSubagent ? (
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  aria-label={gt`Stop subagent`}
+                  disabled={stopping}
+                  onClick={() => void stopSubagent()}
+                >
+                  {stopping ? (
+                    <Spinner size="xs" />
+                  ) : (
+                    <SquareIcon className="size-3 fill-current text-destructive" />
+                  )}
+                </Button>
+              }
+              label={gt`Stop subagent`}
+              side="bottom"
+            />
+          ) : null}
+          {props.onOpenInMainView ? (
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  aria-label={gt`Open in main view`}
+                  onClick={props.onOpenInMainView}
+                >
+                  <ArrowUpRightIcon />
+                </Button>
+              }
+              label={gt`Open in main view`}
+              side="bottom"
+            />
+          ) : null}
+          <Button
+            variant="ghost-muted"
+            size="icon-xs"
+            aria-label={gt`Close subagent`}
+            onClick={props.onClose}
+          >
+            <XIcon />
+          </Button>
+        </div>
+      )}
       {renderState === "missing" ? (
         <p className="p-3 text-xs text-muted-foreground">
           {isSideChat ? (
