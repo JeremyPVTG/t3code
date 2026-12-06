@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -19,7 +19,10 @@ import { questionAttachmentDraftId } from "../../questionAttachments";
 import { readComposerImageBytes } from "./composerAttachmentFiles";
 import { MAX_COMPRESSIBLE_SOURCE_BYTES } from "../../lib/imageCompression";
 import {
+  adoptPreparedSubmissionRevision,
   getPreparingComposerImages,
+  holdComposerSend,
+  joinPreparedImagesToDraft,
   useSubmitAfterPreparingImages,
 } from "./preparingComposerImages";
 import {
@@ -299,17 +302,18 @@ it("falls back to local file paths when files exceed attachment limits or fail c
   const insertLocalFileFallbackPaths = vi.fn<
     (
       entries: ReadonlyArray<LocalFilePathFallbackEntry>,
-      options?: {
+      options: {
+        readonly originTargetKey: string;
         readonly selection?: { start: number; end: number };
         readonly focus?: boolean;
         readonly joiningPreparedImages?: boolean;
+        readonly isEntryLive?: (entry: LocalFilePathFallbackEntry) => boolean;
       },
     ) => Promise<LocalFilePathFallbackResult>
   >(async (entries) => ({
-    inserted: true,
+    status: "completed",
     insertedCount: entries.length,
-    failedError: null,
-    active: true,
+    failedEntries: [],
   }));
   const input = {
     activeThreadId: threadId,
@@ -370,15 +374,19 @@ it("falls back to local file paths when files exceed attachment limits or fail c
         fallbackError: "'panorama.png' is too large to attach, even after compression.",
       }),
     ],
-    {},
+    { originTargetKey: target },
   );
 
   // When fallback insertion fails (e.g. WSL path conversion fails), the original limit error surfaces.
   insertLocalFileFallbackPaths.mockResolvedValueOnce({
-    inserted: false,
+    status: "completed",
     insertedCount: 0,
-    failedError: "'Fight Night Round 3 (USA).7z' exceeds the 1 MB attachment limit.",
-    active: true,
+    failedEntries: [
+      {
+        path: "/Users/test/Downloads/Fight Night Round 3 (USA).7z",
+        fallbackError: "'Fight Night Round 3 (USA).7z' exceeds the 1 MB attachment limit.",
+      },
+    ],
   });
   const failed = await act(() => intake.stageComposerAttachments([archive]));
   expect(failed).toEqual({ inserted: false, staged: 0 });
@@ -399,27 +407,55 @@ it("falls back to local file paths when files exceed attachment limits or fail c
   );
 });
 
-it("falls back to a local path when image compression fails as too-large without cancelling a held send", async () => {
+function QuestionSendProbe(props: {
+  target: string;
+  ready: (controls: {
+    holdSend: ReturnType<typeof useSubmitAfterPreparingImages>;
+    setAnswer: (next: string) => void;
+  }) => void;
+}) {
+  const [answer, setAnswer] = useState("");
+  const holdSend = useSubmitAfterPreparingImages(props.target, false, JSON.stringify([answer]), []);
+  useEffect(() => props.ready({ holdSend, setAnswer }));
+  return null;
+}
+
+it("preserves held draft and question sends on too-large image path fallback, and cancels when stale", async () => {
   const target = DraftId.make("intake-compressed-image-path-fallback");
   const threadId = ThreadId.make("thread");
   const store = useComposerDraftStore.getState();
   using _draft = { [Symbol.dispose]: () => store.clearComposerContent(target) };
-  const resumeCompression = deferred<void>();
+  let resumeCompression = deferred<void>();
   compression.prepare.mockReset().mockImplementation(async () => {
     await resumeCompression.promise;
     return { ok: false as const, reason: "too-large" as const };
   });
   const setThreadError = vi.fn();
-  const insertLocalFileFallbackPaths = vi.fn(async () => ({
-    inserted: true,
-    insertedCount: 1,
-    failedError: null,
-    active: true,
-  }));
+  let setAnswer!: (next: string) => void;
+  let holdQuestionSend!: ReturnType<typeof useSubmitAfterPreparingImages>;
+  let fallbackOutcome: "insert" | "stale" = "insert";
+  const insertLocalFileFallbackPaths = vi.fn(
+    async (
+      entries: ReadonlyArray<LocalFilePathFallbackEntry>,
+      options: { readonly originTargetKey: string; readonly joiningPreparedImages?: boolean },
+    ): Promise<LocalFilePathFallbackResult> => {
+      if (fallbackOutcome === "stale") return { status: "stale" };
+      const nextText = entries.map((entry) => entry.path).join(" ");
+      const write = () => {
+        store.setPrompt(target, nextText);
+        setAnswer(nextText);
+      };
+      if (options.joiningPreparedImages) {
+        joinPreparedImagesToDraft(write);
+        adoptPreparedSubmissionRevision(options.originTargetKey, JSON.stringify([nextText]));
+      } else {
+        write();
+      }
+      return { status: "completed", insertedCount: entries.length, failedEntries: [] };
+    },
+  );
   const gif = new File([new Uint8Array(256)], "huge.gif", { type: "image/gif" });
   let intake!: Intake;
-  let holdSend!: ReturnType<typeof useSubmitAfterPreparingImages>;
-  const send = vi.fn();
   await using _screen = await render(
     <>
       <Harness
@@ -453,31 +489,44 @@ it("falls back to a local path when image compression fails as too-large without
           intake = value;
         }}
       />
-      <SendProbe
+      <QuestionSendProbe
         target={target}
-        ready={(value) => {
-          holdSend = value;
+        ready={(controls) => {
+          holdQuestionSend = controls.holdSend;
+          setAnswer = controls.setAnswer;
         }}
       />
     </>,
   );
 
+  // Successful fallback updates both draft prompt and question revision without cancelling held sends.
   const attaching = intake.stageComposerAttachments([gif]);
-  expect(holdSend(send)).toBe(true);
+  const draftHold = holdComposerSend(target);
+  const questionSend = vi.fn();
+  expect(draftHold).not.toBeNull();
+  expect(holdQuestionSend(questionSend)).toBe(true);
   await act(async () => {
     resumeCompression.resolve();
     const result = await attaching;
     expect(result).toEqual({ inserted: true, staged: 1 });
   });
-  expect(insertLocalFileFallbackPaths).toHaveBeenCalledWith(
-    [
-      expect.objectContaining({
-        path: "/tmp/huge.gif",
-        fallbackError: "'huge.gif' is too large to attach, even after compression.",
-      }),
-    ],
-    { joiningPreparedImages: true },
-  );
-  expect(send).toHaveBeenCalledOnce();
+  expect(await draftHold).toEqual({ status: "ready" });
+  expect(store.getComposerDraft(target)?.prompt).toBe("/tmp/huge.gif");
+  expect(questionSend).toHaveBeenCalledOnce();
+  expect(setThreadError).toHaveBeenLastCalledWith(threadId, null);
+
+  // When the fallback target went stale (e.g. switched drafts), the held send cancels instead of firing empty.
+  fallbackOutcome = "stale";
+  resumeCompression = deferred<void>();
+  store.setPrompt(target, "");
+  const staleAttaching = intake.stageComposerAttachments([gif]);
+  const staleHold = holdComposerSend(target);
+  expect(staleHold).not.toBeNull();
+  await act(async () => {
+    resumeCompression.resolve();
+    const result = await staleAttaching;
+    expect(result).toEqual({ inserted: false, staged: 0 });
+  });
+  expect(await staleHold).toEqual({ status: "cancelled" });
   expect(setThreadError).toHaveBeenLastCalledWith(threadId, null);
 });

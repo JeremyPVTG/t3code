@@ -116,7 +116,7 @@ describe("canFallbackLocalFileToPath", () => {
       false,
     ],
     ["composer cannot accept text", { ...allowed, canInsertComposerText: false }, false],
-  ] as const)("returns %s for %s", (_label, input, expected) => {
+  ] as const)("handles %s", (_label, input, expected) => {
     expect(canFallbackLocalFileToPath(input)).toBe(expected);
   });
 });

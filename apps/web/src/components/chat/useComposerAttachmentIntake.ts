@@ -65,16 +65,18 @@ import {
 } from "./preparingComposerImages";
 
 export interface LocalFilePathFallbackEntry {
+  readonly id?: string;
   readonly path: string;
   readonly fallbackError: string;
 }
 
-export interface LocalFilePathFallbackResult {
-  readonly inserted: boolean;
-  readonly insertedCount: number;
-  readonly failedError: string | null;
-  readonly active: boolean;
-}
+export type LocalFilePathFallbackResult =
+  | { readonly status: "stale" }
+  | {
+      readonly status: "completed";
+      readonly insertedCount: number;
+      readonly failedEntries: ReadonlyArray<LocalFilePathFallbackEntry>;
+    };
 
 /**
  * Takes files into the draft: validates and reserves slots, compresses images, inserts
@@ -115,10 +117,12 @@ export function useComposerAttachmentIntake(input: {
   readonly resolveLocalFileFallbackPath?: (file: File) => string | null;
   readonly insertLocalFileFallbackPaths?: (
     entries: ReadonlyArray<LocalFilePathFallbackEntry>,
-    options?: {
+    options: {
+      readonly originTargetKey: string;
       readonly selection?: { start: number; end: number };
       readonly focus?: boolean;
       readonly joiningPreparedImages?: boolean;
+      readonly isEntryLive?: (entry: LocalFilePathFallbackEntry) => boolean;
     },
   ) => Promise<LocalFilePathFallbackResult>;
 }) {
@@ -374,20 +378,28 @@ export function useComposerAttachmentIntake(input: {
         changeQuestionAttachmentPreparation(questionAttachmentTarget, preparingImages.length);
     }
 
+    let fallbackCancelledSend = false;
     if (localPathFallbacks.length > 0 && insertLocalFileFallbackPaths) {
       const fallbackResult = await insertLocalFileFallbackPaths(localPathFallbacks, {
+        originTargetKey: attachmentTargetKey,
         ...(insertedAny || options?.selection === undefined
           ? {}
           : { selection: options.selection }),
         ...(options?.focus === undefined ? {} : { focus: options.focus }),
         ...(preparingImages.length > 0 ? { joiningPreparedImages: true } : {}),
       });
-      if (fallbackResult.inserted) {
-        insertedAny = true;
-        stagedCount += fallbackResult.insertedCount;
-      }
-      if (fallbackResult.active && fallbackResult.failedError !== null) {
-        setThreadError(threadId, fallbackResult.failedError);
+      if (fallbackResult.status === "stale") {
+        fallbackCancelledSend = true;
+      } else {
+        if (fallbackResult.insertedCount > 0) {
+          insertedAny = true;
+          stagedCount += fallbackResult.insertedCount;
+        }
+        const lastFailed = fallbackResult.failedEntries[fallbackResult.failedEntries.length - 1];
+        if (lastFailed) {
+          fallbackCancelledSend = true;
+          setThreadError(threadId, lastFailed.fallbackError);
+        }
       }
     }
     if (preparingImages.length === 0) return { inserted: insertedAny, staged: stagedCount };
@@ -437,28 +449,66 @@ export function useComposerAttachmentIntake(input: {
       compressed.push({ id, file: result.file });
     }
     pendingInsertion?.dispose();
-    const movedThread = preparingImages.map(movedPreparingImageThread).find(Boolean);
-    const completionTargetKey = movedThread ? composerTargetKey(movedThread) : attachmentTargetKey;
+    const initialMovedThread = preparingImages.map(movedPreparingImageThread).find(Boolean);
+    const initialCompletionTargetKey = initialMovedThread
+      ? composerTargetKey(initialMovedThread)
+      : attachmentTargetKey;
     const activeTooLargeFallbacks = compressedTooLargeFallbacks.filter(({ id }) =>
-      isPreparingComposerImage(completionTargetKey, id),
+      isPreparingComposerImage(initialCompletionTargetKey, id),
     );
+    let fallbackInsertedAfterCompression = false;
+    const insertedFallbackIds = new Set<string>();
     if (activeTooLargeFallbacks.length > 0) {
-      if (movedThread || !insertLocalFileFallbackPaths) {
+      if (initialMovedThread || !insertLocalFileFallbackPaths) {
         for (const entry of activeTooLargeFallbacks) {
           compressionErrors.set(entry.id, entry.fallbackError);
         }
       } else {
         const fallbackResult = await insertLocalFileFallbackPaths(activeTooLargeFallbacks, {
+          originTargetKey: attachmentTargetKey,
           ...(options?.focus === undefined ? {} : { focus: options.focus }),
           joiningPreparedImages: true,
+          isEntryLive: (entry) =>
+            entry.id !== undefined &&
+            isPreparingComposerImage(attachmentTargetKey, entry.id) &&
+            !preparingImages.some(
+              (image) => image.id === entry.id && movedPreparingImageThread(image) !== undefined,
+            ),
         });
-        if (fallbackResult.inserted) {
-          insertedAny = true;
-          stagedCount += fallbackResult.insertedCount;
+        if (fallbackResult.status === "stale") {
+          fallbackCancelledSend = true;
+        } else {
+          const failedIds = new Set(
+            fallbackResult.failedEntries
+              .map((entry) => entry.id)
+              .filter((id): id is string => id !== undefined),
+          );
+          if (fallbackResult.insertedCount > 0) {
+            insertedAny = true;
+            stagedCount += fallbackResult.insertedCount;
+            fallbackInsertedAfterCompression = true;
+            for (const entry of activeTooLargeFallbacks) {
+              if (!failedIds.has(entry.id)) insertedFallbackIds.add(entry.id);
+            }
+          }
+          for (const failed of fallbackResult.failedEntries) {
+            if (failed.id !== undefined) {
+              compressionErrors.set(failed.id, failed.fallbackError);
+            }
+          }
         }
-        if (fallbackResult.active && fallbackResult.failedError !== null) {
-          const last = activeTooLargeFallbacks[activeTooLargeFallbacks.length - 1];
-          if (last) compressionErrors.set(last.id, fallbackResult.failedError);
+      }
+    }
+    // Re-read after awaiting path conversion: a question image may have moved to the thread.
+    const movedThread = preparingImages.map(movedPreparingImageThread).find(Boolean);
+    const completionTargetKey = movedThread ? composerTargetKey(movedThread) : attachmentTargetKey;
+    if (movedThread) {
+      for (const entry of activeTooLargeFallbacks) {
+        if (
+          !insertedFallbackIds.has(entry.id) &&
+          isPreparingComposerImage(completionTargetKey, entry.id)
+        ) {
+          compressionErrors.set(entry.id, entry.fallbackError);
         }
       }
     }
@@ -498,7 +548,10 @@ export function useComposerAttachmentIntake(input: {
     const stillPreparingIds = removePreparingComposerImages(
       completionTargetKey,
       new Set(preparingImages.map((image) => image.id)),
-      { cancelSubmission: completionErrors.length > 0 || unrestoredImageNames.length > 0 },
+      {
+        cancelSubmission:
+          completionErrors.length > 0 || unrestoredImageNames.length > 0 || fallbackCancelledSend,
+      },
     );
     if (questionAttachmentTarget && !movedThread)
       changeQuestionAttachmentPreparation(questionAttachmentTarget, -stillPreparingIds.size);
@@ -514,7 +567,7 @@ export function useComposerAttachmentIntake(input: {
           insertAttachmentReferences(
             storedImages.map(imageContextReference),
             undefined,
-            pendingInsertion,
+            fallbackInsertedAfterCompression ? undefined : pendingInsertion,
             options?.focus,
           ),
         ) || insertedAny;

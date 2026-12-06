@@ -79,6 +79,7 @@ export function addPreparingComposerImages(
   images: ReadonlyArray<PreparingComposerImage>,
 ): void {
   if (images.length > 0) {
+    adoptedPreparedRevisions.delete(targetKey);
     heldSends.get(targetKey)?.({ status: "cancelled" });
   }
   usePreparingComposerImageStore.setState((state) => ({
@@ -127,6 +128,12 @@ export function removePreparingComposerImages(
 
 // Bumped on cancel so a send held for the cancelled images is dropped rather than released.
 const cancelGenerations = new Map<string, number>();
+// One-shot question-answer revision produced while prepared images are joining the draft.
+const adoptedPreparedRevisions = new Map<string, string>();
+
+export function adoptPreparedSubmissionRevision(targetKey: string, revision: string): void {
+  adoptedPreparedRevisions.set(targetKey, revision);
+}
 
 export type HeldComposerSendResult =
   | { readonly status: "ready" }
@@ -139,6 +146,7 @@ const useHeldSendStore = create<{ readonly targetKeys: Readonly<Record<string, t
 let preparedImagesJoiningDraft = false;
 
 function invalidatePendingSubmit(targetKey: string) {
+  adoptedPreparedRevisions.delete(targetKey);
   cancelGenerations.set(targetKey, (cancelGenerations.get(targetKey) ?? 0) + 1);
   heldSends.get(targetKey)?.({ status: "cancelled" });
 }
@@ -294,27 +302,40 @@ export function useSubmitAfterPreparingImages(
   useEffect(() => {
     const pending = pendingRef.current;
     if (!pending) return;
+    const adoptedRevision = adoptedPreparedRevisions.get(targetKey);
+    const activePending =
+      adoptedRevision !== undefined && adoptedRevision === revision
+        ? (() => {
+            adoptedPreparedRevisions.delete(targetKey);
+            const nextPending = { ...pending, revision };
+            pendingRef.current = nextPending;
+            return nextPending;
+          })()
+        : pending;
     const current = new Set([...attachmentIds, ...preparing.map((image) => image.id)]);
     if (
-      pending.targetKey !== targetKey ||
-      pending.revision !== revision ||
-      pending.cancelGeneration !== (cancelGenerations.get(targetKey) ?? 0) ||
-      [...current].some((id) => !pending.attachmentIds.has(id)) ||
-      [...pending.readyAttachmentIds].some((id) => !current.has(id))
+      activePending.targetKey !== targetKey ||
+      activePending.revision !== revision ||
+      activePending.cancelGeneration !== (cancelGenerations.get(targetKey) ?? 0) ||
+      [...current].some((id) => !activePending.attachmentIds.has(id)) ||
+      [...activePending.readyAttachmentIds].some((id) => !current.has(id))
     ) {
+      adoptedPreparedRevisions.delete(targetKey);
       pendingRef.current = null;
       return;
     }
     // An image that joins the draft while the send waits counts as ready, so removing it drops it.
-    for (const id of attachmentIds) pending.readyAttachmentIds.add(id);
+    for (const id of attachmentIds) activePending.readyAttachmentIds.add(id);
     if (preparing.length > 0 || blocked) return;
+    adoptedPreparedRevisions.delete(targetKey);
     pendingRef.current = null;
     // After the composer's later effects have synced its draft refs to this render.
-    queueMicrotask(pending.submit);
+    queueMicrotask(activePending.submit);
   }, [preparing, targetKey, blocked, revision, attachmentIds]);
   return useStableCallback((submit: () => void) => {
     const preparingNow = getPreparingComposerImages(targetKey);
     if (preparingNow.length === 0) return false;
+    adoptedPreparedRevisions.delete(targetKey);
     pendingRef.current = {
       targetKey,
       cancelGeneration: cancelGenerations.get(targetKey) ?? 0,

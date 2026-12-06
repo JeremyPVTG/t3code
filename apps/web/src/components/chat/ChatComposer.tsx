@@ -332,6 +332,7 @@ import {
 } from "./useComposerAttachmentIntake";
 import { isQueuedFileAttachment, isQueuedImageAttachment } from "./queuedMessageEdit";
 import {
+  adoptPreparedSubmissionRevision,
   cancelHeldComposerSend,
   countPreparingComposerImages,
   joinPreparedImagesToDraft,
@@ -779,9 +780,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     attachmentTargetKeyRef.current = attachmentTargetKey;
   });
   const composerMountedRef = useRef(true);
-  const pendingReplacementCursorRef = useRef<{ value: string; expandedCursor: number } | null>(
-    null,
-  );
+  const pendingReplacementCursorRef = useRef<{
+    targetKey: string;
+    value: string;
+    expandedCursor: number;
+  } | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks unmount so an awaited folder conversion cannot write into ChatView's reused promptRef
   useLayoutEffect(() => {
     composerMountedRef.current = true;
@@ -1812,6 +1815,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     textChanged: boolean,
     fromHistory = false,
   ) => {
+    pendingReplacementCursorRef.current = null;
     refreshWorkspaceSnapshotOnTyping();
     const trigger = cursorAdjacentToMention
       ? null
@@ -2012,6 +2016,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     promptRef.current = next.text;
     pendingReplacementCursorRef.current = {
+      targetKey: attachmentTargetKey,
       value: next.text,
       expandedCursor: nextExpandedCursor,
     };
@@ -3025,7 +3030,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       position === "cursor"
         ? editorSnapshot && editorSnapshot.value === prompt
           ? editorSnapshot.expandedCursor
-          : pendingCursor?.value === prompt
+          : pendingCursor?.targetKey === attachmentTargetKey && pendingCursor.value === prompt
             ? pendingCursor.expandedCursor
             : readComposerSnapshot().expandedCursor
         : prompt.length;
@@ -3107,16 +3112,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ) === true,
     });
 
+  const canUseLocalFileFallback = (target: FolderDropTarget = resolveFolderTarget()) =>
+    canFallbackLocalFileToPath({
+      runtimeMode: compatibleRuntimeMode,
+      runtimeModeCeilingDenial,
+      runtimeModeLimits,
+      canInsertComposerText,
+      target,
+    });
+
   const resolveLocalFileFallbackPath = (file: File): string | null => {
-    if (
-      !canFallbackLocalFileToPath({
-        runtimeMode: compatibleRuntimeMode,
-        runtimeModeCeilingDenial,
-        runtimeModeLimits,
-        canInsertComposerText,
-        target: resolveFolderTarget(),
-      })
-    ) {
+    if (!canUseLocalFileFallback()) {
       return null;
     }
     return resolveLocalFilePath(file, window.desktopBridge?.getPathForFile);
@@ -3124,7 +3130,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const commitLocalFileFallbackPaths = (
     paths: ReadonlyArray<string>,
-    options?: {
+    options: {
+      readonly originTargetKey: string;
       readonly selection?: { start: number; end: number };
       readonly focus?: boolean;
       readonly joiningPreparedImages?: boolean;
@@ -3132,13 +3139,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   ): boolean => {
     if (
       paths.length === 0 ||
-      !canFallbackLocalFileToPath({
-        runtimeMode: compatibleRuntimeMode,
-        runtimeModeCeilingDenial,
-        runtimeModeLimits,
-        canInsertComposerText,
-        target: resolveFolderTarget(),
-      })
+      !composerMountedRef.current ||
+      attachmentTargetKeyRef.current !== options.originTargetKey ||
+      !canUseLocalFileFallback()
     ) {
       return false;
     }
@@ -3146,7 +3149,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       .map((path) => (isLiteralPendingAnswer ? path : serializeComposerFileLink(path)))
       .join(" ")} `;
     const insert = () => {
-      if (options?.selection) {
+      if (options.selection) {
         const prompt = promptRef.current;
         const needsLeadingSpace =
           options.selection.start > 0 && !/\s/.test(prompt[options.selection.start - 1] ?? "");
@@ -3164,10 +3167,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       return insertComposerTextStable(text, "cursor", {
         ensureLeadingBoundary: true,
-        ...(options?.focus === undefined ? {} : { focus: options.focus }),
+        ...(options.focus === undefined ? {} : { focus: options.focus }),
       });
     };
-    const inserted = options?.joiningPreparedImages ? joinPreparedImagesToDraft(insert) : insert();
+    const inserted = options.joiningPreparedImages ? joinPreparedImagesToDraft(insert) : insert();
+    if (
+      inserted &&
+      options.joiningPreparedImages &&
+      activePendingProgress?.activeQuestion &&
+      activePendingUserInput
+    ) {
+      adoptPreparedSubmissionRevision(
+        attachmentTargetKey,
+        JSON.stringify([promptRef.current, activePendingProgress.selectedOptionValues]),
+      );
+    }
     if (inserted && isComposerCollapsedMobile) {
       expandMobileComposer();
     }
@@ -3177,80 +3191,83 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const insertLocalFileFallbackPaths = async (
     entries: ReadonlyArray<LocalFilePathFallbackEntry>,
-    options?: {
+    options: {
+      readonly originTargetKey: string;
       readonly selection?: { start: number; end: number };
       readonly focus?: boolean;
       readonly joiningPreparedImages?: boolean;
+      readonly isEntryLive?: (entry: LocalFilePathFallbackEntry) => boolean;
     },
   ): Promise<LocalFilePathFallbackResult> => {
     if (entries.length === 0) {
-      return { inserted: false, insertedCount: 0, failedError: null, active: true };
+      return { status: "completed", insertedCount: 0, failedEntries: [] };
+    }
+    if (!composerMountedRef.current || attachmentTargetKeyRef.current !== options.originTargetKey) {
+      return { status: "stale" };
     }
     const target = resolveFolderTarget();
-    if (
-      !canFallbackLocalFileToPath({
-        runtimeMode: compatibleRuntimeMode,
-        runtimeModeCeilingDenial,
-        runtimeModeLimits,
-        canInsertComposerText,
-        target,
-      })
-    ) {
-      return {
-        inserted: false,
-        insertedCount: 0,
-        failedError: entries[entries.length - 1]?.fallbackError ?? null,
-        active: true,
-      };
+    if (!canUseLocalFileFallback(target)) {
+      return { status: "completed", insertedCount: 0, failedEntries: entries };
     }
-    const draftKey = attachmentTargetKeyRef.current;
-    const resolvedPaths: string[] = [];
-    let failedError: string | null = null;
+    const convertedEntries: Array<{
+      readonly entry: LocalFilePathFallbackEntry;
+      readonly path: string;
+    }> = [];
+    const failedEntries: LocalFilePathFallbackEntry[] = [];
     if (typeof target === "string") {
       for (const entry of entries) {
-        resolvedPaths.push(entry.path);
+        convertedEntries.push({ entry, path: entry.path });
       }
     } else {
       const bridge = window.desktopBridge;
-      pendingDraftWork.begin(draftKey);
+      pendingDraftWork.begin(options.originTargetKey);
       const converted = await Promise.all(
         entries.map(
           (entry) =>
             bridge
               ?.toLocalBackendPath(target.wslBackendId, entry.path)
               .catch(() => null)
-              .then((path) => path ?? null) ?? Promise.resolve(null),
+              .then((path) => (typeof path === "string" && path.length > 0 ? path : null)) ??
+            Promise.resolve(null),
         ),
-      ).finally(() => pendingDraftWork.end(draftKey));
-      if (!composerMountedRef.current || attachmentTargetKeyRef.current !== draftKey) {
-        return { inserted: false, insertedCount: 0, failedError: null, active: false };
+      ).finally(() => pendingDraftWork.end(options.originTargetKey));
+      if (
+        !composerMountedRef.current ||
+        attachmentTargetKeyRef.current !== options.originTargetKey
+      ) {
+        return { status: "stale" };
       }
       for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index]!;
         const path = converted[index] ?? null;
         if (path !== null) {
-          resolvedPaths.push(path);
-        } else {
-          failedError = entries[index]!.fallbackError;
+          convertedEntries.push({ entry, path });
+        } else if (!options.isEntryLive || options.isEntryLive(entry)) {
+          failedEntries.push(entry);
         }
       }
     }
-    if (resolvedPaths.length === 0) {
-      return { inserted: false, insertedCount: 0, failedError, active: true };
+    const liveEntries = options.isEntryLive
+      ? convertedEntries.filter(({ entry }) => options.isEntryLive!(entry))
+      : convertedEntries;
+    if (liveEntries.length === 0) {
+      return { status: "completed", insertedCount: 0, failedEntries };
     }
-    const inserted = commitLocalFileFallbackPathsStable(resolvedPaths, options);
+    const inserted = commitLocalFileFallbackPathsStable(
+      liveEntries.map(({ path }) => path),
+      options,
+    );
     if (!inserted) {
       return {
-        inserted: false,
+        status: "completed",
         insertedCount: 0,
-        failedError: entries[entries.length - 1]?.fallbackError ?? failedError,
-        active: true,
+        failedEntries: [...failedEntries, ...liveEntries.map(({ entry }) => entry)],
       };
     }
     return {
-      inserted: true,
-      insertedCount: resolvedPaths.length,
-      failedError,
-      active: true,
+      status: "completed",
+      insertedCount: liveEntries.length,
+      failedEntries,
     };
   };
   const insertLocalFileFallbackPathsStable = useStableCallback(insertLocalFileFallbackPaths);

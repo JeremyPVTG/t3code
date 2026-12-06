@@ -693,14 +693,14 @@ it("pastes oversized local files as path chips in full access and keeps the limi
       "primary",
       "C:\\Users\\test\\Fight Night Round 3 (USA).7z",
     );
+    await expect
+      .element(
+        page.getByRole("button", {
+          name: "Preview /mnt/c/Users/test/Fight Night Round 3 (USA).7z",
+        }),
+      )
+      .toBeVisible();
   }
-  await expect
-    .element(
-      page.getByRole("button", {
-        name: "Preview /mnt/c/Users/test/Fight Night Round 3 (USA).7z",
-      }),
-    )
-    .toBeVisible();
 
   // Outside full access, the same local file still hits the attachment size limit error.
   const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
