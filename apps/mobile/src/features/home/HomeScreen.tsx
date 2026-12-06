@@ -109,6 +109,7 @@ import {
   homeProjectIconFallbacksByKey,
   findHomeProjectScope,
   type HomeProjectSortOrder,
+  resolveProjectFolderNewThreadProject,
   sortHomeProjectScopes,
 } from "./homeThreadList";
 import { createSwipeRowActivation } from "./swipe-row-activation";
@@ -524,7 +525,17 @@ export function HomeScreen(props: HomeScreenProps) {
   const hasAnyThreads =
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
-    threadListV2Layout.settledCount > 0;
+    threadListV2Layout.settledCount > 0 ||
+    (threadListV2Layout.projectFolders?.length ?? 0) > 0;
+  const selectedThread =
+    selectedThreadKey === null
+      ? undefined
+      : props.threads.find(
+          (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
+        );
+  const preferredFolderProjectRef = selectedThread
+    ? { environmentId: selectedThread.environmentId, projectId: selectedThread.projectId }
+    : null;
   const listPaddingBottom = Math.max(
     props.noticeClearance,
     Platform.OS === "ios"
@@ -600,14 +611,12 @@ export function HomeScreen(props: HomeScreenProps) {
     if (item.type === "v2-project-folder") {
       const scope = folderScopeByKey.get(item.folderKey);
       if (scope === undefined) return null;
-      const newThreadProject = scope.archived
-        ? undefined
-        : [scope.representative, ...scope.projects].find(
-            (project) =>
-              !project.isScratch &&
-              project.archivedAt == null &&
-              (rowPermissionsByEnvironmentId.get(project.environmentId)?.canOperateThread ?? false),
-          );
+      const newThreadProject = resolveProjectFolderNewThreadProject({
+        scope,
+        preferredProjectRef: preferredFolderProjectRef,
+        canOperate: (environmentId) =>
+          rowPermissionsByEnvironmentId.get(environmentId)?.canOperateThread ?? false,
+      });
       return (
         <ThreadListV2ProjectFolderHeader
           scope={scope}
@@ -765,6 +774,12 @@ export function HomeScreen(props: HomeScreenProps) {
     savedConnectionsById: props.savedConnectionsById,
     searchQuery: props.searchQuery,
     selectedThreadKey,
+    preferredFolderProjectKey: preferredFolderProjectRef
+      ? scopedProjectKey(
+          preferredFolderProjectRef.environmentId,
+          preferredFolderProjectRef.projectId,
+        )
+      : null,
     threadSearchMatchByKey,
     activeReorderEnabled,
     folderScopeByKey,

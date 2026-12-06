@@ -286,9 +286,9 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const frame = useRef<number | null>(null);
   const [preview, setPreview] = useState<Drag | null>(null);
   const [translateY] = useState(() => new Animated.Value(0));
-  const latest = useRef({ rows, planners, moveThread, activeReorderDisabled });
+  const latest = useRef({ rows, planners, configs, moveThread, activeReorderDisabled });
   // oxlint-disable-next-line react/refs -- The autoscroll rAF loop started at drag start reads the current rows and planners on every frame.
-  latest.current = { rows, planners, moveThread, activeReorderDisabled };
+  latest.current = { rows, planners, configs, moveThread, activeReorderDisabled };
 
   function stop() {
     if (frame.current !== null) cancelAnimationFrame(frame.current);
@@ -339,18 +339,17 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
           !target.thread || contentY < target.offset + target.height / 2 ? "before" : "after",
       };
       if (target.section === "settled") {
-        if (current.sourceSection !== "settled" && configs.has(current.thread.environmentId))
+        if (
+          current.sourceSection !== "settled" &&
+          latest.current.configs.has(current.thread.environmentId)
+        )
           destination = { section: "settled", targetId: null, placement: "before" };
       } else if (target.section === "active" && latest.current.activeReorderDisabled) {
-        if (current.sourceSection !== "active") {
-          const intoActive: Destination = {
-            section: "active",
-            targetId: null,
-            placement: "before",
-          };
-          if (latest.current.planners.active(keyOf(current.thread), intoActive) !== null)
-            destination = intoActive;
-        }
+        if (
+          current.sourceSection !== "active" &&
+          latest.current.configs.has(current.thread.environmentId)
+        )
+          destination = { section: "active", targetId: null, placement: "before" };
       } else if (latest.current.planners[target.section](keyOf(current.thread), candidate) !== null)
         destination = candidate;
     }
@@ -489,6 +488,8 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                           if (!label) return [];
                           if (section === "settled")
                             return configLoaded ? [{ name: section, label }] : [];
+                          if (section === "active" && activeReorderDisabled)
+                            return configLoaded ? [{ name: section, label }] : [];
                           if (
                             ((section === "pinned" || thread.pinnedAt != null) && !configLoaded) ||
                             (section === "active" && item.section === "settled" && !configLoaded) ||
@@ -540,11 +541,17 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                               }
                               sectionActions={sectionActions}
                               onSectionMove={(section) => {
-                                void moveThread(thread, {
-                                  section,
-                                  targetId: null,
-                                  placement: "before",
-                                });
+                                void moveThread(
+                                  thread,
+                                  {
+                                    section,
+                                    targetId: null,
+                                    placement: "before",
+                                  },
+                                  section === "active" && activeReorderDisabled
+                                    ? { skipActiveReorder: true }
+                                    : undefined,
+                                );
                               }}
                               canMoveUp={planner?.(item.key, "up") != null}
                               canMoveDown={planner?.(item.key, "down") != null}
@@ -562,7 +569,14 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                                 if (frame.current !== null) cancelAnimationFrame(frame.current);
                                 frame.current = null;
                                 drag.current = null;
-                                void moveThread(current.thread, current.destination).finally(stop);
+                                void moveThread(
+                                  current.thread,
+                                  current.destination,
+                                  current.destination.section === "active" &&
+                                    latest.current.activeReorderDisabled
+                                    ? { skipActiveReorder: true }
+                                    : undefined,
+                                ).finally(stop);
                               }}
                             />
                           </>

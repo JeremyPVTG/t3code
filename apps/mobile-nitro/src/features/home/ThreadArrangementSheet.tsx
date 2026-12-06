@@ -340,15 +340,11 @@ export function ThreadArrangementSheet() {
           destination = { section: "settled", targetId: null, placement: "before" };
         }
       } else if (target.section === "active" && latest.current.activeReorderDisabled) {
-        if (current.sourceSection !== "active") {
-          const intoActive: Destination = {
-            section: "active",
-            targetId: null,
-            placement: "before",
-          };
-          if (latest.current.planners.active(keyOf(current.thread), intoActive) !== null) {
-            destination = intoActive;
-          }
+        if (
+          current.sourceSection !== "active" &&
+          latest.current.configs.has(current.thread.environmentId)
+        ) {
+          destination = { section: "active", targetId: null, placement: "before" };
         }
       } else if (
         latest.current.planners[target.section](keyOf(current.thread), candidate) !== null
@@ -388,7 +384,13 @@ export function ThreadArrangementSheet() {
       return;
     }
     drag.current = null;
-    void moveThread(current.thread, current.destination).finally(stop);
+    void moveThread(
+      current.thread,
+      current.destination,
+      current.destination.section === "active" && latest.current.activeReorderDisabled
+        ? { skipActiveReorder: true }
+        : undefined,
+    ).finally(stop);
   };
 
   const visiblePreview = preview?.orderVersion === orderVersion ? preview : null;
@@ -482,6 +484,16 @@ export function ThreadArrangementSheet() {
                     }
                     continue;
                   }
+                  if (section === "active" && activeReorderDisabled) {
+                    if (configLoaded) {
+                      menuItems.push({
+                        id: `section:${section}`,
+                        title: label,
+                        systemImage: "arrow.uturn.backward",
+                      });
+                    }
+                    continue;
+                  }
                   if (
                     ((section === "pinned" || thread.pinnedAt != null) && !configLoaded) ||
                     (section === "active" && item.section === "settled" && !configLoaded) ||
@@ -555,11 +567,17 @@ export function ThreadArrangementSheet() {
                               | "pinned"
                               | "active"
                               | "settled";
-                            void moveThread(thread, {
-                              section: targetSection,
-                              targetId: null,
-                              placement: "before",
-                            });
+                            void moveThread(
+                              thread,
+                              {
+                                section: targetSection,
+                                targetId: null,
+                                placement: "before",
+                              },
+                              targetSection === "active" && activeReorderDisabled
+                                ? { skipActiveReorder: true }
+                                : undefined,
+                            );
                           }
                         }}
                       />

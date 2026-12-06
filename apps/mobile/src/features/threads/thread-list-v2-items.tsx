@@ -537,7 +537,7 @@ export const ThreadListV2ProjectFolderHeader = memo(
     readonly pane?: "screen" | "sidebar";
     readonly onToggle: (folderKey: string) => void;
     /** Left out for a folder no thread can start in. */
-    readonly onNewThread?: ((scope: HomeProjectScope) => void) | undefined;
+    readonly onNewThread?: (() => void) | undefined;
   }) {
     const gt = useGT();
     const m = useMessages();
@@ -603,10 +603,10 @@ export const ThreadListV2ProjectFolderHeader = memo(
             accessibilityLabel={gt`New thread in ${{ project: scope.title }}`}
             accessibilityRole="button"
             className={cn(
-              "absolute top-0 h-10 w-10 items-center justify-center",
+              "absolute inset-y-0 w-10 items-center justify-center",
               sidebarPane ? "right-8" : "right-10",
             )}
-            onPress={() => onNewThread(scope)}
+            onPress={onNewThread}
             style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
           >
             <SymbolView

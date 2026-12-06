@@ -63,6 +63,7 @@ import {
   buildHomeProjectScopes,
   homeProjectIconFallbacksByKey,
   resolveHomeProjectFilterScope,
+  resolveProjectFolderNewThreadProject,
   sortHomeProjectScopes,
 } from "../home/homeThreadList";
 import { SwipeableScrollGateProvider, useSwipeableScrollGate } from "../home/thread-swipe-actions";
@@ -313,10 +314,19 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   } = useThreadListProjectFolders({
     enabled: boringSidebarEnabled,
     projectScopes,
-    threads,
+    threads: launchingThreads,
     filterScope: selectedProjectScope,
     collapsedKeys: collapsedProjectFolderKeys,
   });
+  const selectedThread =
+    selectedThreadKey === null
+      ? undefined
+      : launchingThreads.find(
+          (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
+        );
+  const preferredFolderProjectRef = selectedThread
+    ? { environmentId: selectedThread.environmentId, projectId: selectedThread.projectId }
+    : null;
   const now = useThreadListNow(threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const rowPermissionsByEnvironmentId = useAtomValue(threadRowPermissionsAtom);
@@ -451,6 +461,12 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     snoozeMenuLocale,
     activeNewTask,
     selectedThreadKey: selectedThreadKey ?? "",
+    preferredFolderProjectKey: preferredFolderProjectRef
+      ? scopedProjectKey(
+          preferredFolderProjectRef.environmentId,
+          preferredFolderProjectRef.projectId,
+        )
+      : null,
     projectByKey,
     projectIconFallbacksByKey,
     projectTitleByProjectKey,
@@ -608,15 +624,12 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       case "v2-project-folder": {
         const scope = folderScopeByKey.get(item.folderKey);
         if (scope === undefined) return null;
-        const newThreadProject = scope.archived
-          ? undefined
-          : [scope.representative, ...scope.projects].find(
-              (project) =>
-                !project.isScratch &&
-                project.archivedAt == null &&
-                (rowPermissionsByEnvironmentId.get(project.environmentId)?.canOperateThread ??
-                  false),
-            );
+        const newThreadProject = resolveProjectFolderNewThreadProject({
+          scope,
+          preferredProjectRef: preferredFolderProjectRef,
+          canOperate: (environmentId) =>
+            rowPermissionsByEnvironmentId.get(environmentId)?.canOperateThread ?? false,
+        });
         return (
           <ThreadListV2ProjectFolderHeader
             scope={scope}

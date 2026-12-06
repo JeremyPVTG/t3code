@@ -8,6 +8,7 @@ export {
   findHomeProjectScope,
   homeProjectIconFallbacksByKey,
   resolveHomeProjectFilterScope,
+  resolveProjectFolderNewThreadProject,
   sortHomeProjectScopes,
   type HomeProjectScope,
   type HomeProjectSortOrder,

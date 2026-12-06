@@ -1,8 +1,11 @@
-import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
+import {
+  buildBoringProjectFolderScopes,
+  shouldKeepEmptyProjectFolder,
+  type HomeProjectScope,
+} from "@t3tools/client-runtime/state/home-project-scopes";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useMemo, useState } from "react";
 
-import { sortHomeProjectScopes, type HomeProjectScope } from "../home/homeThreadList";
 import type { ThreadListV2ProjectFolders } from "./threadListV2";
 
 /**
@@ -18,17 +21,11 @@ export function useThreadListProjectFolders(input: {
 }) {
   const { enabled, projectScopes, threads, filterScope, collapsedKeys } = input;
   const [showAllKeys, setShowAllKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const scopes = useMemo(() => {
-    if (!enabled) return null;
-    if (filterScope !== null) return [filterScope];
-    const sorted = sortHomeProjectScopes({
-      scopes: projectScopes,
-      threads,
-      pendingTasks: [],
-      projectSortOrder: "updated_at",
-    });
-    return [...pickableProjectGroups(sorted), ...sorted.filter((scope) => scope.archived)];
-  }, [enabled, filterScope, projectScopes, threads]);
+  const scopes = useMemo(
+    () =>
+      enabled ? buildBoringProjectFolderScopes({ projectScopes, threads, filterScope }) : null,
+    [enabled, filterScope, projectScopes, threads],
+  );
   const scopeByKey = useMemo(
     () => new Map((scopes ?? []).map((scope) => [scope.key, scope] as const)),
     [scopes],
@@ -42,7 +39,7 @@ export function useThreadListProjectFolders(input: {
               key: scope.key,
               memberProjectRefs: scope.projectRefs,
               // A filtered or pinned project keeps its folder, so a thread can start in it.
-              keepEmpty: filterScope !== null || (scope.pinned && !scope.archived),
+              keepEmpty: shouldKeepEmptyProjectFolder(scope, filterScope),
             })),
             collapsedKeys,
             showAllKeys,

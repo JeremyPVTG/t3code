@@ -66,7 +66,7 @@ function useConnectedEnvironments(): ReadonlyArray<LabsEnvironment> {
   return environments;
 }
 
-/** apps/mobile's Labs page: per-machine betas, each machine's own setting deciding. */
+/** apps/mobile's Labs page: device sidebar beta and per-machine betas. */
 export function LabsScreen() {
   const m = useMessages();
   const boringSidebarEnabled = useAtomValue(preferencesAtom, (prefs) => prefs.boringSidebarEnabled);

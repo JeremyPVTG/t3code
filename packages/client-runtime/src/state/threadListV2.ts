@@ -5,7 +5,7 @@ import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import { mFallback, msg, type M } from "gt-i18n";
 
 import { resolveThreadProviderStack, type EnvironmentThreadShell } from "./models.ts";
-import { createInboxReturnTracker, sortWorkingThreadsBySend } from "./threadInbox.ts";
+import { createInboxReturnTracker } from "./threadInbox.ts";
 import {
   createMemoizedSettledThreadSorter,
   deriveThreadListShelves,
@@ -874,6 +874,7 @@ export function buildThreadListV2Items(input: {
     snoozeEnvironmentIds: input.snoozeEnvironmentIds,
     queuedThreadKeys: input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined,
     workingShelfEnabled,
+    sortActiveBySend: projectFolders !== null,
     isWorking: input.isWorking,
     inboxReturnAt: input.inboxReturnAt,
     sortSettled: sortSettledThreadsReusingLast,
@@ -939,11 +940,9 @@ export function buildThreadListV2Items(input: {
 
   const orderedPinned = applyPendingThreadOrder(partition.pinnedThreads, "pinned", pending);
   const orderedActive =
-    projectFolders !== null
-      ? sortWorkingThreadsBySend(partition.activeThreads)
-      : workingShelfEnabled
-        ? partition.activeThreads
-        : applyPendingThreadOrder(partition.activeThreads, "active", pending);
+    projectFolders !== null || workingShelfEnabled
+      ? partition.activeThreads
+      : applyPendingThreadOrder(partition.activeThreads, "active", pending);
   const selectedThreadKey = input.selectedThreadKey ?? null;
   const shelves = deriveThreadListShelves({
     workingThreads: partition.workingThreads,

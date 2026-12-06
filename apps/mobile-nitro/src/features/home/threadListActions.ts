@@ -656,7 +656,11 @@ export function acknowledgeWoke(thread: Thread, wokeAt: string) {
  * Moves a thread within its section or across sections (pin, unpin, wake, unsettle, settle),
  * planned against the whole section. Keeps the row in place while commands are in flight.
  */
-export async function moveThread(input: Thread, direction: ThreadMoveDestination) {
+export async function moveThread(
+  input: Thread,
+  direction: ThreadMoveDestination,
+  options?: { readonly skipActiveReorder?: boolean },
+) {
   const thread = liveThread(input);
   const title = m(msg("Could not move thread"));
   if (!checkPermission(thread, title) || thread.archivedAt !== null) return false;
@@ -673,6 +677,20 @@ export async function moveThread(input: Thread, direction: ThreadMoveDestination
     const settled = await settleThread(thread);
     appAtomRegistry.set(threadDropBusyAtom, false);
     return settled;
+  }
+  if (section === "active" && options?.skipActiveReorder === true) {
+    if (!configLoaded(thread)) return false;
+    const lifecycle = threadDropLifecycle(thread, "active", new Date().toISOString());
+    if (!lifecycle.unpin && !lifecycle.unsettle && !lifecycle.unsnooze) return false;
+    appAtomRegistry.set(threadDropBusyAtom, true);
+    const moved = await (async () => {
+      if (lifecycle.unpin && !(await unpinThread(thread))) return false;
+      if (lifecycle.unsettle && !(await unsettleThread(thread))) return false;
+      if (lifecycle.unsnooze && !(await unsnoozeThread(thread))) return false;
+      return true;
+    })();
+    appAtomRegistry.set(threadDropBusyAtom, false);
+    return moved;
   }
   const configs = appAtomRegistry.get(environmentServerConfigsAtom);
   const connected = new Set(appAtomRegistry.get(connectedEnvironmentIdsAtom));

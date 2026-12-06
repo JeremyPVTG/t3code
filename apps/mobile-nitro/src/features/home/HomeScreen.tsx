@@ -30,9 +30,12 @@ import {
   workspaceConnectionStatusPresentation,
 } from "@t3tools/client-runtime/state/workspace";
 import {
+  buildBoringProjectFolderScopes,
   buildHomeProjectScopes,
   homeProjectIconFallbacksByKey,
   resolveHomeProjectFilterScope,
+  resolveProjectFolderNewThreadProject,
+  shouldKeepEmptyProjectFolder,
   sortHomeProjectScopes,
   type HomeProjectScope,
 } from "@t3tools/client-runtime/state/home-project-scopes";
@@ -647,17 +650,13 @@ function ChatsContent() {
     [preferences.threadListCollapsedProjectFolders],
   );
   const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const folderScopes = useMemo(() => {
-    if (!boringSidebarEnabled) return null;
-    if (projectScope !== null) return [projectScope];
-    const sorted = sortHomeProjectScopes({
-      scopes: projectScopes,
-      threads,
-      pendingTasks: [],
-      projectSortOrder: "updated_at",
-    });
-    return [...pickableProjectGroups(sorted), ...sorted.filter((scope) => scope.archived)];
-  }, [boringSidebarEnabled, projectScope, projectScopes, threads]);
+  const folderScopes = useMemo(
+    () =>
+      boringSidebarEnabled
+        ? buildBoringProjectFolderScopes({ projectScopes, threads, filterScope: projectScope })
+        : null,
+    [boringSidebarEnabled, projectScope, projectScopes, threads],
+  );
   const folderScopeByKey = useMemo(
     () => new Map((folderScopes ?? []).map((scope) => [scope.key, scope] as const)),
     [folderScopes],
@@ -670,8 +669,7 @@ function ChatsContent() {
             groups: folderScopes.map((scope) => ({
               key: scope.key,
               memberProjectRefs: scope.projectRefs,
-              // A filtered or pinned project keeps its folder, so a thread can start in it.
-              keepEmpty: projectScope !== null || (scope.pinned && !scope.archived),
+              keepEmpty: shouldKeepEmptyProjectFolder(scope, projectScope),
             })),
             collapsedKeys: collapsedProjectFolderKeys,
             showAllKeys: showAllFolderKeys,
@@ -775,7 +773,6 @@ function ChatsContent() {
       inbox,
       snoozedShelfExpanded,
       settledShelfExpanded,
-      selectedThreadKey,
     ],
   );
   const pendingTasks = useMemo(() => {
@@ -1002,7 +999,15 @@ function ChatsContent() {
   const hasAnyThreads =
     threads.some((thread) => thread.archivedAt === null) ||
     allPendingTasks.length > 0 ||
-    layout.settledCount > 0;
+    layout.settledCount > 0 ||
+    (layout.projectFolders?.length ?? 0) > 0;
+  const preferredFolderProjectRef = useMemo(() => {
+    if (selectedThreadKey === null) return null;
+    const thread = threads.find(
+      (entry) => `${entry.environmentId}:${entry.id}` === selectedThreadKey,
+    );
+    return thread ? { environmentId: thread.environmentId, projectId: thread.projectId } : null;
+  }, [selectedThreadKey, threads]);
 
   const { title: emptyTitle, detail: emptyDetail } = listEmpty;
   const hiddenSettledCount = layout.hiddenSettledCount;
@@ -1062,14 +1067,11 @@ function ChatsContent() {
       } else if (entry.type === "v2-project-folder") {
         const scope = folderScopeByKey.get(entry.folderKey);
         if (scope === undefined) continue;
-        const newThreadProject = scope.archived
-          ? undefined
-          : [scope.representative, ...scope.projects].find(
-              (project) =>
-                !project.isScratch &&
-                project.archivedAt == null &&
-                (operateScopes.get(project.environmentId)?.canOperate ?? false),
-            );
+        const newThreadProject = resolveProjectFolderNewThreadProject({
+          scope,
+          preferredProjectRef: preferredFolderProjectRef,
+          canOperate: (environmentId) => operateScopes.get(environmentId)?.canOperate ?? false,
+        });
         listRows.push({
           type: "projectFolder",
           key: entry.key,
@@ -1168,6 +1170,7 @@ function ChatsContent() {
     projectIconFallbacksByKey,
     operateScopes,
     folderScopeByKey,
+    preferredFolderProjectRef,
     toggleProjectFolder,
     toggleProjectFolderShowAll,
     startNewThreadInProject,

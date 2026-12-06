@@ -192,3 +192,56 @@ export function sortHomeProjectScopes(input: {
     ),
   );
 }
+
+/**
+ * The project folder scopes of the boring thread list, in filter order with archived projects
+ * last. A project filter leaves only its folder.
+ */
+export function buildBoringProjectFolderScopes(input: {
+  readonly projectScopes: ReadonlyArray<HomeProjectScope>;
+  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly filterScope: HomeProjectScope | null;
+}): ReadonlyArray<HomeProjectScope> {
+  if (input.filterScope !== null) return [input.filterScope];
+  const sorted = sortHomeProjectScopes({
+    scopes: input.projectScopes,
+    threads: input.threads,
+    pendingTasks: [],
+    projectSortOrder: "updated_at",
+  });
+  return [...pickableProjectGroups(sorted), ...sorted.filter((scope) => scope.archived)];
+}
+
+/** Whether a boring-mode folder stays listed even with zero active threads. */
+export function shouldKeepEmptyProjectFolder(
+  scope: HomeProjectScope,
+  filterScope: HomeProjectScope | null,
+): boolean {
+  return filterScope !== null || (scope.pinned && !scope.archived);
+}
+
+/**
+ * The target project for a folder's `+` new-thread action, or undefined when no open,
+ * non-scratch, operable project belongs to the folder. Prefers the open thread's checkout when
+ * it belongs to this folder.
+ */
+export function resolveProjectFolderNewThreadProject(input: {
+  readonly scope: HomeProjectScope;
+  readonly preferredProjectRef?: ScopedProjectRef | null | undefined;
+  readonly canOperate: (environmentId: EnvironmentId) => boolean;
+}): EnvironmentProject | undefined {
+  if (input.scope.archived) return undefined;
+  const isEligible = (project: EnvironmentProject) =>
+    !project.isScratch && project.archivedAt == null && input.canOperate(project.environmentId);
+  const preferredRef = input.preferredProjectRef;
+  const preferred = preferredRef
+    ? input.scope.projects.find(
+        (project) =>
+          project.environmentId === preferredRef.environmentId &&
+          project.id === preferredRef.projectId &&
+          isEligible(project),
+      )
+    : undefined;
+  if (preferred !== undefined) return preferred;
+  return [input.scope.representative, ...input.scope.projects].find(isEligible);
+}
