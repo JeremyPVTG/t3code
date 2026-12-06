@@ -22841,5 +22841,6 @@
       }
     ]
   ],
-  "4ffc7bec32e0b867": ["Éléments de navigation : ", ["enabled"], " sur ", ["total"], " activés"]
+  "4ffc7bec32e0b867": ["Éléments de navigation : ", ["enabled"], " sur ", ["total"], " activés"],
+  "b68e9a4abf5fb73a": "Les pièces jointes ont été modifiées dans un autre onglet. Rechargez et réessayez."
 }

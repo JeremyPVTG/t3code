@@ -22438,5 +22438,6 @@
       }
     ]
   ],
-  "4ffc7bec32e0b867": ["Navigation entries: ", ["enabled"], " of ", ["total"], " on"]
+  "4ffc7bec32e0b867": ["Navigation entries: ", ["enabled"], " of ", ["total"], " on"],
+  "b68e9a4abf5fb73a": "Attachments changed in another tab. Reload and try again."
 }
