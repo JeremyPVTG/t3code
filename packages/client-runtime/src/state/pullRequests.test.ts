@@ -4,6 +4,7 @@ import { vi } from "vite-plus/test";
 import {
   EnvironmentId,
   AuthSourceControlWriteScope,
+  IssueTrackerKind,
   ProjectId,
   PullRequestOperationError,
   SourceControlProviderKind,
@@ -22,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -40,6 +42,7 @@ import * as ConnectionProfileStore from "../connection/profileStore.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
+import { createIssueEnvironmentAtoms } from "./issues.ts";
 import {
   applyPullRequestSummaryEdits,
   createLinkedPullRequestSummaryAtomFamily,
@@ -1717,4 +1720,104 @@ it.effect("paints a saved stack answer at once while the host read is out", () =
       expect(waiting.registry.get(waitingStacks.answered(target))).toBe(false);
     }),
   ),
+);
+
+it.effect(
+  "shares one linked-thread refresh stream across pull request and issue atoms and skips identical emissions",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let refreshSubscriptions = 0;
+        const prReads = yield* Queue.unbounded<void>();
+        const issueReads = yield* Queue.unbounded<void>();
+        const linkSignals = yield* Queue.unbounded<number>();
+        const linkSignalsConsumed = yield* Queue.unbounded<number>();
+        const prSignals = yield* Queue.unbounded<number>();
+        const client = {
+          [WS_METHODS.serverGetConfig]: () =>
+            Effect.succeed({
+              environment: { capabilities: { linkedThreadRefreshes: true } },
+            }),
+          [WS_METHODS.pullRequestsSubscribeRefreshes]: () => Stream.fromQueue(prSignals),
+          [WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes]: () => {
+            refreshSubscriptions += 1;
+            return Stream.fromQueue(linkSignals).pipe(
+              Stream.rechunk(1),
+              Stream.tap((value) => Queue.offer(linkSignalsConsumed, value)),
+            );
+          },
+          [WS_METHODS.pullRequestsLinkedThreads]: () =>
+            Effect.sync(() => {
+              Queue.offerUnsafe(prReads, undefined);
+              return { threads: [] };
+            }),
+          [WS_METHODS.issuesLinkedThreads]: () =>
+            Effect.sync(() => {
+              Queue.offerUnsafe(issueReads, undefined);
+              return { threads: [] };
+            }),
+        } as unknown as WsRpcProtocolClient;
+        const { runtime, registry, supervisor } = yield* makeTestRuntime(client);
+        registry.set(initialConfigs(TARGET.environmentId), {
+          environment: { capabilities: { linkedThreadRefreshes: true } },
+        });
+        const pullRequests = createPullRequestEnvironmentAtoms(runtime);
+        const issues = createIssueEnvironmentAtoms(runtime);
+        const prLinkedAtom = pullRequests.linkedThreads({
+          environmentId: TARGET.environmentId,
+          input: actionReference,
+        });
+        const issueLinkedAtom = issues.linkedThreads({
+          environmentId: TARGET.environmentId,
+          input: {
+            tracker: IssueTrackerKind.make("github"),
+            host: "github.com",
+            scope: "acme/web",
+            key: "42",
+          },
+        });
+        const unsubPr = registry.mount(prLinkedAtom);
+        const unsubIssue = registry.mount(issueLinkedAtom);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            unsubPr();
+            unsubIssue();
+          }),
+        );
+
+        yield* Queue.take(prReads);
+        yield* Queue.take(issueReads);
+        expect(refreshSubscriptions).toBe(1);
+
+        yield* Queue.offer(linkSignals, 1);
+        expect(yield* Queue.take(linkSignalsConsumed)).toBe(1);
+        yield* Queue.take(prReads);
+        yield* Queue.take(issueReads);
+        expect(refreshSubscriptions).toBe(1);
+
+        // Replacing config with the same capability and re-emitting revision 1 within the same session must not refetch either query.
+        registry.set(initialConfigs(TARGET.environmentId), {
+          environment: { capabilities: { linkedThreadRefreshes: true } },
+        });
+        yield* Queue.offer(linkSignals, 1);
+        expect(yield* Queue.take(linkSignalsConsumed)).toBe(1);
+        yield* Effect.yieldNow;
+        expect(yield* Queue.size(prReads)).toBe(0);
+        expect(yield* Queue.size(issueReads)).toBe(0);
+
+        // A replacement session (e.g. after server restart) that emits revision 1 must refresh both queries.
+        yield* SubscriptionRef.set(supervisor.session, Option.some(session(client)));
+        yield* Queue.take(prReads);
+        yield* Queue.take(issueReads);
+        expect(refreshSubscriptions).toBe(2);
+
+        yield* Queue.offer(linkSignals, 1);
+        expect(yield* Queue.take(linkSignalsConsumed)).toBe(1);
+        yield* Queue.take(prReads);
+        yield* Queue.take(issueReads);
+        expect(yield* Queue.size(prReads)).toBe(0);
+        expect(yield* Queue.size(issueReads)).toBe(0);
+        expect(refreshSubscriptions).toBe(2);
+      }),
+    ),
 );

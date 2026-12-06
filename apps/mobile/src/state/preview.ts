@@ -75,6 +75,7 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
   const eventsAtom = previewEnvironment.events({ environmentId: ref.environmentId, input: {} });
   return Atom.make((get) => {
     let disposed = false;
+    let sawLiveList = false;
     let state = EMPTY_TABS;
     // Lists can land after events they predate; replay newer events on each list.
     let list: PreviewListResult | null = null;
@@ -97,6 +98,7 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
     });
     get.subscribe(listAtom, (result) => {
       if (!AsyncResult.isSuccess(result)) return;
+      sawLiveList = true;
       const next = applyList(result.value);
       if (next) publish(next);
     });
@@ -116,9 +118,13 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
     get.mount(eventsAtom);
     const cached = get.once(listAtom);
     if (AsyncResult.isSuccess(cached)) state = applyList(cached.value) ?? state;
-    queueMicrotask(() => {
-      if (!disposed) get.refresh(listAtom);
-    });
+    if (!sawLiveList && !AsyncResult.isInitial(cached) && !cached.waiting) {
+      queueMicrotask(() => {
+        if (disposed || sawLiveList) return;
+        const current = get.once(listAtom);
+        if (!AsyncResult.isInitial(current) && !current.waiting) get.refresh(listAtom);
+      });
+    }
     return state;
   }).pipe(Atom.setIdleTTL(1_000), Atom.withLabel(`mobile-preview-tabs:${threadKey}`));
 });

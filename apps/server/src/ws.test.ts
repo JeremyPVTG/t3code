@@ -1022,6 +1022,7 @@ it.effect.each([
   "expired-targets",
   "direct-pending",
   "direct-cached",
+  "direct-settled",
   "direct-failed",
   "direct-interrupted",
 ] as const)(
@@ -1098,7 +1099,9 @@ it.effect.each([
             direct
               ? Deferred.succeed(directStarted, undefined).pipe(
                   Effect.andThen(
-                    discovery === "direct-cached" ? Effect.void : Deferred.await(finishDirect),
+                    discovery === "direct-cached" || discovery === "direct-settled"
+                      ? Effect.void
+                      : Deferred.await(finishDirect),
                   ),
                   Effect.andThen(
                     discovery === "direct-failed"
@@ -1194,7 +1197,7 @@ it.effect.each([
       );
       assert.deepEqual(
         snapshot.config.directEndpoints,
-        discovery === "direct-cached" ? endpoints : bound,
+        discovery === "direct-cached" || discovery === "direct-settled" ? endpoints : bound,
       );
       assert.isFalse(snapshot.config.settings.defaultAutoPull);
       assert.deepEqual(snapshot.config.keybindings, omitKeybindings ? [] : initialKeybindings);
