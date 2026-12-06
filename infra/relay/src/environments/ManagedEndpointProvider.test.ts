@@ -341,7 +341,9 @@ function makeAllocations(calls: AllocationCall[] = []) {
     withClaimedTunnel: (input, effect) =>
       Effect.suspend(() => {
         const current = allocations.get(allocationKey(input));
-        return current?.tunnelId === input.tunnelId && current.generation === input.generation
+        return current !== undefined &&
+          (input.tunnelId === undefined || current.tunnelId === input.tunnelId) &&
+          current.generation === input.generation
           ? effect.pipe(
               Effect.asSome,
               Effect.onError(() =>

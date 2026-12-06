@@ -200,20 +200,39 @@ function makeHarness() {
     listForAddresses: (digests, _now) =>
       Effect.sync(() => [...rows.values()].filter((r) => digests.includes(r.addressDigest))),
     transition: (input) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const row = rows.get(input.requestId);
         if (!row || !input.from.includes(row.status)) return null;
         if (input.expiresAtLte !== undefined && row.expiresAt > input.expiresAtLte) return null;
         if (input.expiresAtGt !== undefined && row.expiresAt <= input.expiresAtGt) return null;
-        const next = { ...row, ...input.set, status: input.to };
+        const now = yield* DateTime.now;
+        const nowText = DateTime.formatIso(now);
+        if (input.requireUnexpired === true && row.expiresAt <= nowText) return null;
+        const resolvedSet =
+          typeof input.set === "function" ? input.set(row, now, nowText) : input.set;
+        const next = { ...row, ...resolvedSet, status: input.to };
         rows.set(row.requestId, next);
         return next;
       }),
     touch: (input) =>
       Effect.sync(() => {
         const row = rows.get(input.requestId);
-        if (row) rows.set(row.requestId, { ...row, lastSeenAt: input.lastSeenAt });
+        if (!row) {
+          onTouch?.();
+          return null;
+        }
+        if (
+          input.activeNow !== undefined &&
+          ((row.status !== "pending" && row.status !== "approved") ||
+            row.expiresAt <= input.activeNow)
+        ) {
+          onTouch?.();
+          return null;
+        }
+        const updated = { ...row, lastSeenAt: input.lastSeenAt };
+        rows.set(input.requestId, updated);
         onTouch?.();
+        return updated;
       }),
     deleteExpiredBefore: () => Effect.succeed(0),
     hasUnrevokedRecovery: (input) =>

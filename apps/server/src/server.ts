@@ -1328,7 +1328,22 @@ const layerMakeServer = Layer.unwrap(
                     managedTunnelsEnabled: record.managedTunnelsEnabled,
                   }),
                   registerRecovery: cloudLink.registerManagedTunnelRecovery(localOrigin),
-                  requestRecovery: (config) => endpointRuntime.requestRecovery(config),
+                  requestRecovery: (config) =>
+                    runManagedTunnelRecovery(config).pipe(
+                      Effect.tap((recovered) =>
+                        recovered
+                          ? Effect.logInfo("T3 Connect managed tunnel recovered")
+                          : Effect.void,
+                      ),
+                      Effect.filterOrFail(
+                        (recovered) => recovered,
+                        () =>
+                          new HostEnrollment.HostEnrollmentRegistrationRevokedError({
+                            message: "Managed tunnel recovery did not complete.",
+                          }),
+                      ),
+                      Effect.asVoid,
+                    ),
                 }).pipe(Effect.tap(() => Effect.logInfo("T3 Connect host request linked"))),
               ).pipe(Effect.forkScoped);
             }

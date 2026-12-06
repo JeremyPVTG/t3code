@@ -119,13 +119,17 @@ function layerTest(input?: {
   readonly provision?: ManagedEndpointProvider.ManagedEndpointProvider["Service"]["provision"];
   readonly reconcileOrigin?: ManagedEndpointProvider.ManagedEndpointProvider["Service"]["reconcileOrigin"];
   readonly confirmProvisioned?: ManagedEndpointProvider.ManagedEndpointProvider["Service"]["confirmProvisioned"];
+  readonly withTransaction?: RelayDb.RelayTransactions["Service"]["withTransaction"];
+  readonly createCredential?: EnvironmentCredentials.EnvironmentCredentials["Service"]["create"];
 }) {
   return EnvironmentLinker.layer.pipe(
     Layer.provideMerge(RelayTokens.layer.pipe(Layer.provide(CloudMintSigner.layer))),
     Layer.provide(
       Layer.mergeAll(
         RelayConfiguration.layer(config),
-        Layer.succeed(RelayDb.RelayTransactions, { withTransaction: (effect) => effect }),
+        Layer.succeed(RelayDb.RelayTransactions, {
+          withTransaction: input?.withTransaction ?? ((effect) => effect),
+        }),
         Layer.succeed(DpopProofs.DpopProofReplay, {
           verifyAndConsume: () => Effect.die("unexpected DPoP proof verification"),
           consume: input?.consume ?? (() => Effect.succeed(true)),
@@ -143,7 +147,7 @@ function layerTest(input?: {
           revokeForUser: () => Effect.succeed(false),
         }),
         Layer.succeed(EnvironmentCredentials.EnvironmentCredentials, {
-          create: () => Effect.succeed("t3env_credential_secret"),
+          create: input?.createCredential ?? (() => Effect.succeed("t3env_credential_secret")),
           authenticate: () => Effect.succeedNone,
           revokeForEnvironmentPublicKey: () => Effect.succeed(false),
         }),
@@ -403,11 +407,14 @@ describe("EnvironmentLinker", () => {
         readonly tunnelId: string;
         readonly expectedGeneration: number | undefined;
       }> = [];
+      const events: Array<string> = [];
       let activeLink: EnvironmentLinks.RelayLinkedEnvironmentRecord | null = null;
       let confirmResult = true;
       let nextGeneration = 1;
       let failProvisionInactive = false;
+      let failRequireActiveUpsert = true;
       let originPendingResult = false;
+      let reconcileMode: "ready" | "fail" | "recovery_required" = "ready";
       let seenActiveLinkRequirement: unknown = undefined;
       return Effect.gen(function* () {
         const linker = yield* EnvironmentLinker.EnvironmentLinker;
@@ -453,6 +460,11 @@ describe("EnvironmentLinker", () => {
         confirmResult = true;
         activeLink = {
           environmentPublicKey: environmentKeyPair.publicKey.trim(),
+          endpoint: {
+            httpBaseUrl: "https://managed.example.test/",
+            wsBaseUrl: "wss://managed.example.test/ws",
+            providerKind: "cloudflare_tunnel",
+          },
         } as EnvironmentLinks.RelayLinkedEnvironmentRecord;
         const revoked = yield* Effect.flip(
           linker.link({
@@ -488,10 +500,12 @@ describe("EnvironmentLinker", () => {
           hostRequestId: "hr_stale",
         });
 
-        // 5. Deferred origin updates skip `reconcileOrigin` when `beforeCommit` aborts, and run
-        // it with `expectedGeneration: generation + 1` only after the transaction commits.
+        // 5. Deferred origin updates: skip on abort, preserve credentials on failed sync,
+        //    guard repair with `requireActiveLink`, and rotate credentials only in tx2.
         failProvisionInactive = false;
+        failRequireActiveUpsert = false;
         originPendingResult = true;
+        events.length = 0;
         const abortedDeferred = yield* Effect.flip(
           linker.link({
             userId: "user_123",
@@ -501,7 +515,37 @@ describe("EnvironmentLinker", () => {
         );
         expect(abortedDeferred._tag).toBe("EnvironmentLinkCommitAborted");
         expect(reconcileCalls).toEqual([]);
+        expect(events).toEqual([]);
 
+        reconcileMode = "fail";
+        events.length = 0;
+        const failedOriginSync = yield* Effect.flip(
+          linker.link({
+            userId: "user_123",
+            request: { ...request, managedTunnelsEnabled: true },
+            beforeCommit: Effect.succeed(true),
+          }),
+        );
+        expect(failedOriginSync._tag).toBe("ManagedEndpointProvisioningFailed");
+        expect(events).toEqual(["tx:commit", "reconcileOrigin"]);
+
+        reconcileMode = "recovery_required";
+        seenActiveLinkRequirement = undefined;
+        events.length = 0;
+        const repairedDeferred = yield* linker.link({
+          userId: "user_123",
+          request: { ...request, managedTunnelsEnabled: true },
+          beforeCommit: Effect.succeed(true),
+        });
+        expect(repairedDeferred.environmentId).toBe("env-link-test");
+        expect(seenActiveLinkRequirement).toEqual({
+          environmentPublicKey: environmentKeyPair.publicKey.trim(),
+          managedTunnelsEnabled: true,
+        });
+
+        reconcileMode = "ready";
+        reconcileCalls.length = 0;
+        events.length = 0;
         const committedDeferred = yield* linker.link({
           userId: "user_123",
           request: { ...request, managedTunnelsEnabled: true },
@@ -514,17 +558,42 @@ describe("EnvironmentLinker", () => {
             expectedGeneration: nextGeneration + 1,
           },
         ]);
+        expect(events).toEqual(["tx:commit", "reconcileOrigin", "credential:create", "tx:commit"]);
       }).pipe(
         Effect.provide(
           layerTest({
             getForUser: () => Effect.succeed(activeLink),
-            reconcileOrigin: (input) =>
+            withTransaction: (effect) =>
+              effect.pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    events.push("tx:commit");
+                  }),
+                ),
+              ),
+            createCredential: () =>
               Effect.sync(() => {
+                events.push("credential:create");
+                return "t3env_credential_secret";
+              }),
+            reconcileOrigin: (input) =>
+              Effect.suspend(() => {
+                events.push("reconcileOrigin");
                 reconcileCalls.push({
                   tunnelId: input.tunnelId,
                   expectedGeneration: input.expectedGeneration,
                 });
-                return "ready" as const;
+                if (reconcileMode === "fail") {
+                  return Effect.fail(
+                    new ManagedEndpointProvider.ManagedEndpointProvisioningFailed({
+                      userId: input.userId,
+                      environmentId: input.environmentId,
+                      stage: "sync-origin",
+                      reason: "claim-lost",
+                    }),
+                  );
+                }
+                return Effect.succeed(reconcileMode);
               }),
             provision: (input) => {
               seenActiveLinkRequirement = input.requireActiveLink;
@@ -551,7 +620,9 @@ describe("EnvironmentLinker", () => {
                     providerKind: "cloudflare_tunnel" as const,
                     connectorToken: "connector-token",
                   },
-                  ...(originPendingResult ? { originPending: true } : {}),
+                  ...(originPendingResult && input.deferOriginUpdate === true
+                    ? { originPending: true }
+                    : {}),
                   allocation: {
                     userId: "user_123",
                     environmentId: "env-link-test",
@@ -583,7 +654,7 @@ describe("EnvironmentLinker", () => {
                 return true;
               }),
             upsert: (input) =>
-              input.requireActiveKey === true
+              input.requireActiveKey === true && failRequireActiveUpsert
                 ? Effect.fail(
                     new EnvironmentLinks.EnvironmentLinkNotActive({
                       userId: input.userId,

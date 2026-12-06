@@ -34,6 +34,7 @@ function makeFakeRelay() {
     status: "pending" as RelayHostRequestStatus,
     relinkChallenge: false,
     pollError: null as { readonly status: number; readonly body: Record<string, unknown> } | null,
+    cancelErrorStatus: null as number | null,
     created: [] as Array<Record<string, unknown>>,
     spent: new Set<string>(),
     requests: 0,
@@ -57,6 +58,12 @@ function makeFakeRelay() {
         return HttpClientResponse.fromWeb(
           request,
           new Response(JSON.stringify(state.pollError.body), { status: state.pollError.status }),
+        );
+      }
+      if (claims.action === "cancel" && state.cancelErrorStatus !== null) {
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response("unavailable", { status: state.cancelErrorStatus }),
         );
       }
       if (claims.action === "create") state.created.push(claims);
@@ -380,7 +387,7 @@ it.effect("keeps retrying when linking fails after approval or during recovery r
     };
     assert.isTrue(yield* HostEnrollment.stepHostEnrollment(failing));
     assert.strictEqual((yield* HostEnrollment.readLocalHostRequest)?.status, "approved");
-    assert.isNotNull((yield* HostEnrollment.readLocalHostRequest)?.lastError);
+    assert.include((yield* HostEnrollment.readLocalHostRequest)?.lastError ?? "", "invalid_proof");
     relay.state.pollError = null;
 
     // Clear the simulated link secrets, create a fresh request, and finish linking cleanly.
@@ -451,6 +458,15 @@ it.effect("stops for good when the request is rejected or cancelled", () => {
       new TextEncoder().encode("t3env_other"),
     );
     yield* secrets.set(CLOUD_MINT_PUBLIC_KEY, new TextEncoder().encode("mint-pk"));
+    // A pending request stays cancellable while auto-cancel hits a transient relay outage,
+    // and only transitions to `cancelled` once the relay confirms it.
+    relay.state.cancelErrorStatus = 503;
+    assert.isTrue(yield* HostEnrollment.stepHostEnrollment(never));
+    assert.strictEqual((yield* HostEnrollment.readLocalHostRequest)?.status, "pending");
+    assert.strictEqual(relay.state.status, "pending");
+    assert.isNotNull((yield* HostEnrollment.readLocalHostRequest)?.lastError);
+    relay.state.cancelErrorStatus = null;
+
     assert.isFalse(yield* HostEnrollment.stepHostEnrollment(never));
     assert.strictEqual((yield* HostEnrollment.readLocalHostRequest)?.status, "cancelled");
     assert.strictEqual(relay.state.status, "cancelled");

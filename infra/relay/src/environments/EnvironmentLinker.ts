@@ -438,7 +438,34 @@ const make = Effect.gen(function* () {
         (input.beforeCommit !== undefined || input.requireActiveKey === true)
           ? provisionedAllocation
           : null;
-      const environmentCredential = yield* transactions
+      const deferOriginUpdateCommit =
+        provisioned?.originPending === true &&
+        provisionedAllocation !== null &&
+        provisionedAllocation.tunnelId !== null;
+      const cleanupAbortedTunnel = (
+        target: ManagedEndpointProvider.ManagedEndpointProvisionedAllocation | null,
+      ) =>
+        target === null
+          ? Effect.void
+          : managedEndpointProvider
+              .deprovision({
+                userId: input.userId,
+                environmentId: verified.environmentId,
+                target,
+                forceDisconnect: true,
+                requireNoActiveLink: true,
+              })
+              .pipe(
+                Effect.tapError((cleanupError) =>
+                  Effect.logWarning("Failed to clean up tunnel provisioned for an aborted link", {
+                    userId: input.userId,
+                    environmentId: verified.environmentId,
+                    errorTag: cleanupError._tag,
+                  }),
+                ),
+                Effect.ignore,
+              );
+      const committedCredential = yield* transactions
         .withTransaction(
           Effect.gen(function* () {
             // Upsert links before `beforeCommit` so every transaction obeys strict lock order
@@ -489,6 +516,12 @@ const make = Effect.gen(function* () {
                 });
               }
             }
+            // When origin ingress reconciliation is deferred until after commit, wait to rotate the
+            // credential until that fallible Cloudflare work succeeds so a failure never revokes
+            // the host's existing working credential.
+            if (deferOriginUpdateCommit) {
+              return null;
+            }
             return yield* credentials.create({
               environmentId: verified.environmentId,
               environmentPublicKey: verified.environmentPublicKey,
@@ -505,79 +538,156 @@ const make = Effect.gen(function* () {
                 })
               : cause,
           ),
-          Effect.tapError(() =>
-            cleanupTarget === null
-              ? Effect.void
-              : managedEndpointProvider
-                  .deprovision({
-                    userId: input.userId,
-                    environmentId: verified.environmentId,
-                    target: cleanupTarget,
-                    forceDisconnect: true,
-                    requireNoActiveLink: true,
-                  })
-                  .pipe(
-                    Effect.tapError((cleanupError) =>
-                      Effect.logWarning(
-                        "Failed to clean up tunnel provisioned for an aborted link",
-                        {
-                          userId: input.userId,
-                          environmentId: verified.environmentId,
-                          errorTag: cleanupError._tag,
-                        },
-                      ),
-                    ),
-                    Effect.ignore,
-                  ),
-          ),
+          Effect.tapError(() => cleanupAbortedTunnel(cleanupTarget)),
         );
       let finalEndpoint = endpoint;
       let finalRuntime = provisioned?.runtime ?? null;
-      if (
-        provisioned?.originPending === true &&
-        provisionedAllocation !== null &&
-        provisionedAllocation.tunnelId !== null
-      ) {
+      let environmentCredential = committedCredential;
+      if (deferOriginUpdateCommit) {
+        const activeLinkGuard = {
+          environmentPublicKey: verified.environmentPublicKey,
+          managedTunnelsEnabled: true,
+          ...(input.recoveryHostRequestId === undefined
+            ? {}
+            : { hostRequestId: input.recoveryHostRequestId }),
+        } as const;
+        const mapPostCommitFailure = <A>(
+          effect: Effect.Effect<A, ManagedEndpointProvider.ManagedEndpointProviderError>,
+        ) =>
+          effect.pipe(
+            Effect.catchTags({
+              ManagedEndpointProvisioningFailed: Effect.fnUntraced(function* (error) {
+                if (error.reason === "inactive-link") {
+                  return yield* new EnvironmentLinkCommitAborted({
+                    userId: input.userId,
+                    environmentId: verified.environmentId,
+                  });
+                }
+                if (error.reason === "claim-lost") {
+                  const current = yield* links.getForUser({
+                    userId: input.userId,
+                    environmentId: verified.environmentId,
+                  });
+                  const stillActive =
+                    current !== null &&
+                    current.environmentPublicKey === verified.environmentPublicKey &&
+                    current.endpoint.providerKind === "cloudflare_tunnel" &&
+                    (input.requireActiveKey === true && input.beforeCommit !== undefined
+                      ? yield* input.beforeCommit
+                      : true);
+                  if (!stillActive) {
+                    return yield* new EnvironmentLinkCommitAborted({
+                      userId: input.userId,
+                      environmentId: verified.environmentId,
+                    });
+                  }
+                }
+                return yield* error;
+              }),
+            }),
+          );
         // An existing ready tunnel's ingress was left untouched until commit succeeded; apply the
         // new origin now against the exact generation confirmed in the transaction above.
-        const syncStatus = yield* managedEndpointProvider.reconcileOrigin({
-          userId: input.userId,
-          environmentId: verified.environmentId,
-          tunnelId: provisionedAllocation.tunnelId,
-          origin: verified.origin,
-          endpoint: provisioned.endpoint,
-          expectedGeneration: provisionedAllocation.generation + 1,
-          requireActiveLink: {
-            environmentPublicKey: verified.environmentPublicKey,
-            managedTunnelsEnabled: true,
-          },
-        });
-        if (syncStatus === "recovery_required") {
-          const repaired = yield* managedEndpointProvider.provision({
+        const syncStatus = yield* mapPostCommitFailure(
+          managedEndpointProvider.reconcileOrigin({
             userId: input.userId,
             environmentId: verified.environmentId,
+            tunnelId: provisionedAllocation.tunnelId,
             origin: verified.origin,
-            ...(input.requireActiveKey === true
-              ? {
-                  requireActiveLink: {
-                    environmentPublicKey: verified.environmentPublicKey,
-                    managedTunnelsEnabled: input.request.managedTunnelsEnabled,
-                    ...(input.recoveryHostRequestId === undefined
-                      ? {}
-                      : { hostRequestId: input.recoveryHostRequestId }),
-                  },
-                }
-              : {}),
-          });
+            endpoint: provisioned.endpoint,
+            expectedGeneration: provisionedAllocation.generation + 1,
+            requireActiveLink: activeLinkGuard,
+          }),
+        );
+        let repairedAllocation: ManagedEndpointProvider.ManagedEndpointProvisionedAllocation | null =
+          null;
+        if (syncStatus === "recovery_required") {
+          // Always require the committed key and managed mode so a concurrent unlink/replacement
+          // cannot be overwritten by a post-commit repair provision.
+          const repaired = yield* mapPostCommitFailure(
+            managedEndpointProvider.provision({
+              userId: input.userId,
+              environmentId: verified.environmentId,
+              origin: verified.origin,
+              requireActiveLink: activeLinkGuard,
+            }),
+          );
           finalEndpoint = repaired.endpoint;
           finalRuntime = repaired.runtime;
+          repairedAllocation = repaired.allocation ?? null;
         }
+        environmentCredential = yield* transactions
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* links
+                .upsert({
+                  ...input,
+                  proof: verified,
+                  endpoint: finalEndpoint,
+                  requireActiveKey: true,
+                })
+                .pipe(
+                  Effect.catchTags({
+                    EnvironmentLinkNotActive: () =>
+                      new EnvironmentLinkCommitAborted({
+                        userId: input.userId,
+                        environmentId: verified.environmentId,
+                      }),
+                  }),
+                );
+              if (input.requireActiveKey === true && input.beforeCommit !== undefined) {
+                const allowed = yield* input.beforeCommit;
+                if (!allowed) {
+                  return yield* new EnvironmentLinkCommitAborted({
+                    userId: input.userId,
+                    environmentId: verified.environmentId,
+                  });
+                }
+              }
+              if (repairedAllocation !== null) {
+                const confirmed =
+                  yield* managedEndpointProvider.confirmProvisioned(repairedAllocation);
+                if (!confirmed) {
+                  return yield* new ManagedEndpointProvider.ManagedEndpointProvisioningFailed({
+                    userId: input.userId,
+                    environmentId: verified.environmentId,
+                    stage: "confirm-allocation",
+                    reason: "claim-lost",
+                    hostname: repairedAllocation.hostname,
+                    tunnelName: repairedAllocation.tunnelName,
+                    ...(repairedAllocation.tunnelId === null
+                      ? {}
+                      : { tunnelId: repairedAllocation.tunnelId }),
+                    ...(repairedAllocation.dnsRecordId === null
+                      ? {}
+                      : { dnsRecordId: repairedAllocation.dnsRecordId }),
+                  });
+                }
+              }
+              return yield* credentials.create({
+                environmentId: verified.environmentId,
+                environmentPublicKey: verified.environmentPublicKey,
+              });
+            }),
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              SqlError.isSqlError(cause)
+                ? new EnvironmentLinks.EnvironmentLinkUpsertPersistenceError({
+                    userId: input.userId,
+                    environmentId: verified.environmentId,
+                    cause,
+                  })
+                : cause,
+            ),
+            Effect.tapError(() => cleanupAbortedTunnel(repairedAllocation)),
+          );
       }
       return {
         environmentId: verified.environmentId,
         endpoint: finalEndpoint,
         endpointRuntime: finalRuntime,
-        environmentCredential,
+        environmentCredential: environmentCredential!,
       };
     }),
   });

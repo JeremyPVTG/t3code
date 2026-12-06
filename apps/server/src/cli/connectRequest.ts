@@ -290,37 +290,53 @@ const requestStatusCommand = Command.make("status", {
         if (HostEnrollment.isActiveHostRequestStatus(record.status)) {
           // Refresh from the relay when it answers; the stored state is the fallback.
           // Only the background service links, so any challenge in this answer is ignored.
-          const completedLocally = yield* HostEnrollment.hasCompletedLocalCloudLink(
-            record.managedTunnelsEnabled,
-          );
+          // Local completion is checked inside `applyRelayHostRequestView` after the poll so a
+          // concurrent worker link cannot be overwritten with `expired`.
           const polled = yield* HostEnrollment.pollHostRequest(record).pipe(
             Effect.provide(layerSigningKey),
-            Effect.map((fresh) => HostEnrollment.localUpdateForRelayView(fresh, completedLocally)),
+            Effect.map((view) => ({ _tag: "view" as const, view })),
             Effect.catchTags({
               HostEnrollmentRefusedError: (error) => {
                 if (error.code === "host_request_rate_limited") {
                   return Effect.succeed(null);
                 }
                 const terminal = HostEnrollment.terminalStatusForRefusal(error);
-                return Effect.succeed(
-                  terminal !== null
-                    ? {
-                        status: terminal,
-                        expiresAt: record.expiresAt,
-                        lastError: error.message,
-                      }
-                    : {
-                        lastError: error.message,
-                      },
-                );
+                return Effect.succeed({
+                  _tag: "update" as const,
+                  update:
+                    terminal !== null
+                      ? {
+                          status: terminal,
+                          expiresAt: record.expiresAt,
+                          lastError: error.message,
+                        }
+                      : {
+                          lastError: error.message,
+                        },
+                });
               },
               HostEnrollmentUnavailableError: () => Effect.succeed(null),
             }),
           );
           if (polled !== null) {
-            const updated = yield* HostEnrollment.updateLocalHostRequest(record, polled);
-            current = updated ??
-              (yield* HostEnrollment.readLocalHostRequest) ?? { ...record, ...polled };
+            const updated =
+              polled._tag === "view"
+                ? yield* HostEnrollment.applyRelayHostRequestView(record, polled.view)
+                : yield* HostEnrollment.updateLocalHostRequest(record, polled.update);
+            current =
+              updated ??
+              (yield* HostEnrollment.readLocalHostRequest) ??
+              (polled._tag === "view"
+                ? {
+                    ...record,
+                    ...HostEnrollment.localUpdateForRelayView(
+                      polled.view,
+                      yield* HostEnrollment.hasCompletedLocalCloudLink(
+                        record.managedTunnelsEnabled,
+                      ),
+                    ),
+                  }
+                : { ...record, ...polled.update });
           } else {
             const now = DateTime.formatIso(yield* DateTime.now);
             if (record.expiresAt <= now) {

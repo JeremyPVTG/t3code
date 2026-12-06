@@ -804,15 +804,27 @@ const make = Effect.gen(function* () {
         allocation === null ||
         allocation.tunnelId !== input.tunnelId ||
         allocation.dnsRecordId === null ||
-        allocation.readyAt === null
+        allocation.readyAt === null ||
+        allocation.tunnelReleasedAt !== null
       ) {
         return "recovery_required";
       }
+      const originMatches =
+        allocation.origin?.localHttpHost === input.origin.localHttpHost &&
+        allocation.origin.localHttpPort === input.origin.localHttpPort;
       if (
         input.expectedGeneration !== undefined &&
-        allocation.generation !== input.expectedGeneration
+        allocation.generation !== input.expectedGeneration &&
+        !originMatches
       ) {
-        return "ready";
+        // Another mutation bumped generation while recorded origin still differs (e.g. a newer
+        // relink or recovery registration): fail with `claim-lost` instead of reporting `"ready"`
+        // on the wrong port or clobbering a newer relink.
+        return yield* new ManagedEndpointProvisioningFailed({
+          ...input,
+          stage: "sync-origin",
+          reason: "claim-lost",
+        });
       }
       const cf = yield* requireCloudflareSettings(config, input);
       const recordedEndpoint = ManagedEndpointAllocations.resolveReadyManagedEndpoint({
@@ -935,21 +947,6 @@ const make = Effect.gen(function* () {
           ),
         );
       if (Option.isNone(updated) || updated.value === "stale") {
-        if (input.expectedGeneration !== undefined) {
-          const current = yield* allocations.get(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ManagedEndpointProvisioningFailed({
-                  ...input,
-                  stage: "load-allocation",
-                  cause,
-                }),
-            ),
-          );
-          return current !== null && current.tunnelId === input.tunnelId
-            ? "ready"
-            : "recovery_required";
-        }
         return yield* new ManagedEndpointProvisioningFailed({
           ...input,
           stage: "sync-origin",
@@ -1435,76 +1432,118 @@ const make = Effect.gen(function* () {
         }
       }
 
-      const tunnelResponse = yield* tunnels.list({ name: tunnelName, isDeleted: false }).pipe(
-        Effect.map((tunnels) => tunnels.result),
-        Effect.map(Arr.findFirst((tunnel) => tunnel.name === tunnelName)),
-        Effect.flatMap(
-          Option.match({
-            onSome: (tunnel) => Effect.succeed(tunnel),
-            onNone: () => tunnels.create({ name: tunnelName, configSrc: "cloudflare" }),
-          }),
-        ),
-        Effect.mapError(
-          (cause) =>
-            new ManagedEndpointProvisioningFailed({
-              userId: input.userId,
-              environmentId: input.environmentId,
-              stage: "ensure-tunnel",
-              hostname,
-              tunnelName,
-              cause,
+      const ensureAndRecordTunnel = Effect.gen(function* () {
+        const tunnelResponse = yield* tunnels.list({ name: tunnelName, isDeleted: false }).pipe(
+          Effect.map((tunnels) => tunnels.result),
+          Effect.map(Arr.findFirst((tunnel) => tunnel.name === tunnelName)),
+          Effect.flatMap(
+            Option.match({
+              onSome: (tunnel) => Effect.succeed(tunnel),
+              onNone: () => tunnels.create({ name: tunnelName, configSrc: "cloudflare" }),
             }),
-        ),
-      );
-      if (!tunnelResponse.id || tunnelResponse.name !== tunnelName) {
-        return yield* new ManagedEndpointProvisioningFailed({
-          userId: input.userId,
-          environmentId: input.environmentId,
-          stage: "validate-tunnel-response",
-          reason: "invalid-tunnel-response",
-          hostname,
-          tunnelName,
-          ...(tunnelResponse.id ? { returnedTunnelId: tunnelResponse.id } : {}),
-          ...(tunnelResponse.name ? { returnedTunnelName: tunnelResponse.name } : {}),
-        });
-      }
-      const tunnel = { id: tunnelResponse.id, name: tunnelResponse.name };
-      const tunnelGeneration = yield* allocations
-        .recordTunnel({
-          userId: input.userId,
-          environmentId: input.environmentId,
-          tunnelId: tunnel.id,
-          generation: allocation.generation,
-          ...(input.requireActiveLink === undefined
-            ? {}
-            : { requireActiveLink: input.requireActiveLink }),
-        })
-        .pipe(
+          ),
           Effect.mapError(
             (cause) =>
               new ManagedEndpointProvisioningFailed({
                 userId: input.userId,
                 environmentId: input.environmentId,
-                stage: "record-tunnel",
+                stage: "ensure-tunnel",
                 hostname,
                 tunnelName,
-                tunnelId: tunnel.id,
                 cause,
               }),
           ),
         );
-      if (tunnelGeneration === null) {
-        // A newer provision can adopt this tunnel by name after our claim fails; leave it available.
-        return yield* new ManagedEndpointProvisioningFailed({
-          userId: input.userId,
-          environmentId: input.environmentId,
-          stage: "record-tunnel",
-          reason: "claim-lost",
-          hostname,
-          tunnelName,
-          tunnelId: tunnel.id,
-        });
-      }
+        if (!tunnelResponse.id || tunnelResponse.name !== tunnelName) {
+          return yield* new ManagedEndpointProvisioningFailed({
+            userId: input.userId,
+            environmentId: input.environmentId,
+            stage: "validate-tunnel-response",
+            reason: "invalid-tunnel-response",
+            hostname,
+            tunnelName,
+            ...(tunnelResponse.id ? { returnedTunnelId: tunnelResponse.id } : {}),
+            ...(tunnelResponse.name ? { returnedTunnelName: tunnelResponse.name } : {}),
+          });
+        }
+        const tunnel = { id: tunnelResponse.id, name: tunnelResponse.name };
+        const tunnelGeneration = yield* allocations
+          .recordTunnel({
+            userId: input.userId,
+            environmentId: input.environmentId,
+            tunnelId: tunnel.id,
+            generation: allocation.generation,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ManagedEndpointProvisioningFailed({
+                  userId: input.userId,
+                  environmentId: input.environmentId,
+                  stage: "record-tunnel",
+                  hostname,
+                  tunnelName,
+                  tunnelId: tunnel.id,
+                  cause,
+                }),
+            ),
+          );
+        if (tunnelGeneration === null) {
+          // A newer provision can adopt this tunnel by name after our claim fails; leave it available.
+          return yield* new ManagedEndpointProvisioningFailed({
+            userId: input.userId,
+            environmentId: input.environmentId,
+            stage: "record-tunnel",
+            reason: "claim-lost",
+            hostname,
+            tunnelName,
+            tunnelId: tunnel.id,
+          });
+        }
+        return { tunnel, tunnelGeneration };
+      });
+
+      const { tunnel, tunnelGeneration } =
+        input.requireActiveLink === undefined
+          ? yield* ensureAndRecordTunnel
+          : yield* allocations
+              .withClaimedTunnel(
+                {
+                  userId: input.userId,
+                  environmentId: input.environmentId,
+                  generation: allocation.generation,
+                  requireActiveLink: input.requireActiveLink,
+                },
+                ensureAndRecordTunnel,
+              )
+              .pipe(
+                Effect.catchTags({
+                  ManagedEndpointAllocationPersistenceError: (cause) =>
+                    Effect.fail(
+                      new ManagedEndpointProvisioningFailed({
+                        userId: input.userId,
+                        environmentId: input.environmentId,
+                        stage: "ensure-tunnel",
+                        hostname,
+                        tunnelName,
+                        cause,
+                      }),
+                    ),
+                }),
+                Effect.filterOrFail(
+                  Option.isSome,
+                  () =>
+                    new ManagedEndpointProvisioningFailed({
+                      userId: input.userId,
+                      environmentId: input.environmentId,
+                      stage: "ensure-tunnel",
+                      reason: "claim-lost",
+                      hostname,
+                      tunnelName,
+                    }),
+                ),
+                Effect.map((claimed) => claimed.value),
+              );
 
       const configured = yield* allocations
         .withClaimedTunnel(

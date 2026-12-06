@@ -603,6 +603,35 @@ export const updateLocalHostRequest = Effect.fn("cloud.host_enrollment.record_st
   );
 });
 
+/** Applies a relay view under the cross-process lock, reading local link completion atomically with the write. */
+export const applyRelayHostRequestView = Effect.fn("cloud.host_enrollment.apply_relay_view")(
+  function* (
+    record: LocalHostRequest,
+    view: Pick<RelayHostRequestHostView, "status" | "expiresAt" | "challenge">,
+  ) {
+    return yield* withHostRequestLock(
+      Effect.gen(function* () {
+        const current = yield* readLocalHostRequest;
+        if (
+          current === null ||
+          current.requestId !== record.requestId ||
+          !isActiveHostRequestStatus(current.status)
+        ) {
+          return null;
+        }
+        const completedLocally = yield* hasCompletedLocalCloudLink(current.managedTunnelsEnabled);
+        const update = localUpdateForRelayView(view, completedLocally);
+        if (current.status === "approved" && update.status === "pending") {
+          return null;
+        }
+        const next = { ...current, ...update, updatedAt: DateTime.formatIso(yield* DateTime.now) };
+        yield* writeLocalHostRequestUnlocked(next);
+        return next;
+      }),
+    );
+  },
+);
+
 // Untraced: runs inside traced `cloud.host_enrollment.complete_link`.
 const linkedAccountMatchesChallenge = Effect.fnUntraced(function* (challenge: string) {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -676,6 +705,17 @@ export const completeHostEnrollmentLink = Effect.fn("cloud.host_enrollment.compl
     }
     if (registration.status === "recovery_required") {
       yield* input.requestRecovery(registration.config);
+      const afterRecovery = yield* readLocalHostRequest;
+      if (
+        afterRecovery !== null &&
+        afterRecovery.requestId === input.record.requestId &&
+        isActiveHostRequestStatus(afterRecovery.status) &&
+        !(yield* hasCompletedLocalCloudLink(true))
+      ) {
+        return yield* new HostEnrollmentRegistrationRevokedError({
+          message: "Managed tunnel recovery did not confirm a working tunnel.",
+        });
+      }
     }
   },
 );
@@ -691,11 +731,33 @@ export const stepHostEnrollment = Effect.fn("cloud.host_enrollment.step")(functi
   const record = yield* readLocalHostRequest;
   if (record === null || !isActiveHostRequestStatus(record.status)) return false;
   // If another flow already linked this machine while a request was still pending, cancel the
-  // stale request so a mistyped or forgotten address can never approve it later.
+  // stale request so a mistyped or forgotten address can never approve it later. Only stop
+  // retrying once the relay confirms the request is no longer active.
   if (record.status === "pending" && (yield* hasCompletedLocalCloudLink(false))) {
-    yield* cancelHostRequest(record).pipe(Effect.ignore);
-    yield* updateLocalHostRequest(record, { status: "cancelled", lastError: null });
-    return false;
+    const cancelled = yield* cancelHostRequest(record).pipe(
+      Effect.map((view) => ({
+        status: view.status,
+        expiresAt: view.expiresAt,
+        lastError: null as string | null,
+      })),
+      Effect.catchTags({
+        HostEnrollmentRefusedError: (error) => {
+          if (error.code === "host_request_rate_limited") {
+            return Effect.succeed(null);
+          }
+          const terminal = terminalStatusForRefusal(error);
+          return Effect.succeed(
+            terminal !== null
+              ? { status: terminal, expiresAt: record.expiresAt, lastError: error.message }
+              : { lastError: error.message },
+          );
+        },
+        HostEnrollmentUnavailableError: (error) => Effect.succeed({ lastError: error.message }),
+      }),
+    );
+    if (cancelled === null) return true;
+    yield* updateLocalHostRequest(record, cancelled);
+    return !("status" in cancelled) || isActiveHostRequestStatus(cancelled.status);
   }
   let keepPollingAfterRefusal = false;
   const view = yield* pollHostRequest(record).pipe(
@@ -723,12 +785,9 @@ export const stepHostEnrollment = Effect.fn("cloud.host_enrollment.step")(functi
   );
   if (view === null) return keepPollingAfterRefusal;
   if (view.challenge === null) {
-    const mapped = localUpdateForRelayView(
-      view,
-      yield* hasCompletedLocalCloudLink(record.managedTunnelsEnabled),
-    );
-    yield* updateLocalHostRequest(record, mapped);
-    return isActiveHostRequestStatus(mapped.status);
+    const applied = yield* applyRelayHostRequestView(record, view);
+    const latest = applied ?? (yield* readLocalHostRequest);
+    return latest !== null && isActiveHostRequestStatus(latest.status);
   }
   const inFlight = localUpdateForRelayView(view, false);
   if (inFlight.status !== record.status || view.expiresAt !== record.expiresAt) {

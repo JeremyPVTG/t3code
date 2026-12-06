@@ -127,6 +127,12 @@ interface ClaimManagedEndpointReleaseInput extends ManagedEndpointAllocationKey 
   readonly requireActiveLink?: ManagedEndpointActiveLinkRequirement;
 }
 
+interface WithClaimedManagedEndpointInput extends ManagedEndpointAllocationKey {
+  readonly tunnelId?: string;
+  readonly generation: number;
+  readonly requireActiveLink?: ManagedEndpointActiveLinkRequirement;
+}
+
 interface EnableManagedEndpointRecoveryInput extends ManagedEndpointAllocationKey {
   readonly tunnelId: string;
   readonly environmentPublicKey: string;
@@ -180,7 +186,7 @@ export class ManagedEndpointAllocations extends Context.Service<
       input: ClaimManagedEndpointReleaseInput,
     ) => Effect.Effect<number | null, ManagedEndpointAllocationPersistenceError>;
     readonly withClaimedTunnel: <A, E, R>(
-      input: ClaimManagedEndpointReleaseInput,
+      input: WithClaimedManagedEndpointInput,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<Option.Option<A>, E | ManagedEndpointAllocationPersistenceError, R>;
     /** Return a teardown claim generation, or null if concurrent provisioning superseded the captured snapshot. */
@@ -649,7 +655,7 @@ const make = Effect.gen(function* () {
     }),
     withClaimedTunnel: Effect.fn("relay.managed_endpoint_allocations.with_claimed_tunnel")(
       function* <A, E, R>(
-        input: ClaimManagedEndpointReleaseInput,
+        input: WithClaimedManagedEndpointInput,
         effect: Effect.Effect<A, E, R>,
       ): Effect.fn.Return<Option.Option<A>, E | ManagedEndpointAllocationPersistenceError, R> {
         const lockError = (cause: unknown) =>
@@ -658,7 +664,7 @@ const make = Effect.gen(function* () {
             stage: "database-request",
             userId: input.userId,
             environmentId: input.environmentId,
-            tunnelId: input.tunnelId,
+            ...(input.tunnelId === undefined ? {} : { tunnelId: input.tunnelId }),
             cause,
           });
         return yield* db.$client
@@ -678,7 +684,9 @@ const make = Effect.gen(function* () {
                 .where(
                   and(
                     whereAllocation(input),
-                    eq(relayManagedEndpointAllocations.tunnelId, input.tunnelId),
+                    ...(input.tunnelId === undefined
+                      ? []
+                      : [eq(relayManagedEndpointAllocations.tunnelId, input.tunnelId)]),
                     eq(relayManagedEndpointAllocations.generation, input.generation),
                   ),
                 )

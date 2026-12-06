@@ -161,13 +161,23 @@ export class HostRequestStore extends Context.Service<
       readonly to: RelayHostRequestStatus;
       readonly expiresAtLte?: string;
       readonly expiresAtGt?: string;
-      readonly set?: Partial<Pick<HostRequestRow, "approverUserId" | "decidedAt" | "expiresAt">>;
+      /** Acquire a row lock before sampling the clock and enforcing `expires_at > now`. */
+      readonly requireUnexpired?: boolean;
+      readonly set?:
+        | Partial<Pick<HostRequestRow, "approverUserId" | "decidedAt" | "expiresAt">>
+        | ((
+            locked: Pick<HostRequestRow, "requestId" | "expiresAt">,
+            now: DateTime.Utc,
+            nowText: string,
+          ) => Partial<Pick<HostRequestRow, "approverUserId" | "decidedAt" | "expiresAt">>);
     }) => Effect.Effect<HostRequestRow | null, HostRequestPersistenceError>;
     readonly touch: (input: {
       readonly requestId: string;
       readonly lastSeenAt: string;
       readonly observed: RelayHostRequestObserved | null;
-    }) => Effect.Effect<void, HostRequestPersistenceError>;
+      /** When set, only touch while active and unexpired, returning the updated row or null. */
+      readonly activeNow?: string;
+    }) => Effect.Effect<HostRequestRow | null, HostRequestPersistenceError>;
     readonly deleteExpiredBefore: (
       cutoff: string,
     ) => Effect.Effect<number, HostRequestPersistenceError>;
@@ -233,7 +243,8 @@ export const layerStore = Layer.effect(
                     eq(t.hostKeyThumbprint, row.hostKeyThumbprint),
                     inArray(t.status, [...ACTIVE]),
                   ),
-                );
+                )
+                .for("update");
               const expiredIds: Array<string> = [];
               const stillActive: Array<HostRequestRow> = [];
               for (const current of activeForKey) {
@@ -379,9 +390,50 @@ export const layerStore = Layer.effect(
         },
       ),
       transition: Effect.fn("HostRequestStore.transition")(function* (input) {
+        if (input.requireUnexpired === true) {
+          return yield* db.$client
+            .withTransaction(
+              Effect.gen(function* () {
+                const locked = yield* db
+                  .select({ requestId: t.requestId, expiresAt: t.expiresAt })
+                  .from(t)
+                  .where(and(eq(t.requestId, input.requestId), inArray(t.status, [...input.from])))
+                  .limit(1)
+                  .for("update");
+                if (locked.length === 0) return null;
+                // Sample the deadline check time only after holding the row lock so waiting on a
+                // concurrent writer cannot let an approval or link commit past `expiresAt`.
+                const now = yield* DateTime.now;
+                const nowText = DateTime.formatIso(now);
+                const resolvedSet =
+                  typeof input.set === "function" ? input.set(locked[0]!, now, nowText) : input.set;
+                const rows = yield* db
+                  .update(t)
+                  .set({ ...resolvedSet, status: input.to })
+                  .where(
+                    and(
+                      eq(t.requestId, input.requestId),
+                      inArray(t.status, [...input.from]),
+                      gt(t.expiresAt, nowText),
+                    ),
+                  )
+                  .returning();
+                return rows[0] ?? null;
+              }),
+            )
+            .pipe(persistence("transition"));
+        }
+        const resolvedSet =
+          typeof input.set === "function"
+            ? input.set(
+                { requestId: input.requestId, expiresAt: "" },
+                yield* DateTime.now,
+                DateTime.formatIso(yield* DateTime.now),
+              )
+            : input.set;
         return yield* db
           .update(t)
-          .set({ ...input.set, status: input.to })
+          .set({ ...resolvedSet, status: input.to })
           .where(
             and(
               eq(t.requestId, input.requestId),
@@ -403,8 +455,20 @@ export const layerStore = Layer.effect(
             lastSeenAt: input.lastSeenAt,
             ...(input.observed ? { observedJson: input.observed } : {}),
           })
-          .where(eq(t.requestId, input.requestId))
-          .pipe(Effect.asVoid, persistence("touch"));
+          .where(
+            input.activeNow === undefined
+              ? eq(t.requestId, input.requestId)
+              : and(
+                  eq(t.requestId, input.requestId),
+                  inArray(t.status, [...ACTIVE]),
+                  gt(t.expiresAt, input.activeNow),
+                ),
+          )
+          .returning()
+          .pipe(
+            Effect.map((rows) => rows[0] ?? null),
+            persistence("touch"),
+          );
       }),
       deleteExpiredBefore: Effect.fn("HostRequestStore.deleteExpiredBefore")(function* (cutoff) {
         return yield* db
@@ -751,12 +815,18 @@ const make = Effect.gen(function* () {
           if (!sameHostRequest(current, candidate) || !ACTIVE.includes(current.status)) {
             return yield* new HostRequestConflict({ status: effectiveStatus(current, now) });
           }
-          yield* store.touch({
+          const touched = yield* store.touch({
             requestId: existing.requestId,
             lastSeenAt: now,
             observed: input.observed,
+            activeNow: now,
           });
-          return hostView(current, now);
+          if (touched === null) {
+            const afterNow = yield* nowIso;
+            const latest = (yield* store.get(existing.requestId)) ?? current;
+            return yield* new HostRequestConflict({ status: effectiveStatus(latest, afterNow) });
+          }
+          return hostView(touched, now);
         }
       }
     },
@@ -859,13 +929,11 @@ const make = Effect.gen(function* () {
             : {
                 // Commit approved -> linked inside the link/credential transaction so a racing undo or expiry aborts before persisting anything.
                 beforeCommit: Effect.gen(function* () {
-                  const currentNow = yield* nowIso;
-                  if (row.expiresAt <= currentNow) return false;
                   const transitioned = yield* store.transition({
                     requestId: row.requestId,
                     from: ["approved"],
                     to: "linked",
-                    expiresAtGt: currentNow,
+                    requireUnexpired: true,
                   });
                   return transitioned !== null;
                 }),
@@ -916,19 +984,19 @@ const make = Effect.gen(function* () {
       if (row.hostKeyThumbprint !== input.hostKeyThumbprint) {
         return yield* new HostRequestInvalid({ reason: "key_mismatch" });
       }
-      const decideNow = yield* DateTime.now;
-      const decideNowText = DateTime.formatIso(decideNow);
       // An approval gets a full lifetime of its own, so a host that is offline for a while still links.
-      const extended = DateTime.formatIso(DateTime.add(decideNow, REQUEST_LIFETIME));
       const approved = yield* store.transition({
         requestId: row.requestId,
         from: ["pending"],
         to: "approved",
-        expiresAtGt: decideNowText,
-        set: {
-          approverUserId: input.userId,
-          decidedAt: decideNowText,
-          expiresAt: extended > row.expiresAt ? extended : row.expiresAt,
+        requireUnexpired: true,
+        set: (locked, decideNow, decideNowText) => {
+          const extended = DateTime.formatIso(DateTime.add(decideNow, REQUEST_LIFETIME));
+          return {
+            approverUserId: input.userId,
+            decidedAt: decideNowText,
+            expiresAt: extended > locked.expiresAt ? extended : locked.expiresAt,
+          };
         },
       });
       if (approved === null) {
@@ -936,7 +1004,7 @@ const make = Effect.gen(function* () {
         const current = (yield* store.get(row.requestId)) ?? row;
         return yield* new HostRequestConflict({ status: effectiveStatus(current, afterNow) });
       }
-      return toClientRecord(approved, decideNowText);
+      return toClientRecord(approved, approved.decidedAt ?? nowText);
     },
   );
 
