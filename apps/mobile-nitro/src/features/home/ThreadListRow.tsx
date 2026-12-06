@@ -97,6 +97,12 @@ const CARD_CONTAINER_LAYOUT = {
   paddingTop: 10,
   paddingBottom: 10,
 } as const;
+const FOLDER_CARD_CONTAINER_LAYOUT = {
+  paddingLeft: 46,
+  paddingRight: 20,
+  paddingTop: 10,
+  paddingBottom: 10,
+} as const;
 const SLIM_CONTAINER_LAYOUT = {
   minHeight: 44,
   flexDirection: "row" as const,
@@ -115,6 +121,10 @@ const SIDEBAR_CARD_CONTAINER_LAYOUT = {
   ...CARD_CONTAINER_LAYOUT,
   paddingLeft: 12,
   paddingRight: 12,
+};
+const SIDEBAR_FOLDER_CARD_CONTAINER_LAYOUT = {
+  ...SIDEBAR_CARD_CONTAINER_LAYOUT,
+  paddingLeft: 38,
 };
 // apps/mobile pads slim rows and shelf headers there by 0.75 rem, which is 10.5 pt.
 const SIDEBAR_SLIM_CONTAINER_LAYOUT = {
@@ -176,6 +186,7 @@ const SEARCH_FLUSH_LAYOUT = { marginTop: 4, paddingLeft: 0 } as const;
 const HISTORY_ICON_LAYOUT = { marginRight: -4 } as const;
 const PROVIDER_NAME_LAYOUT = { marginLeft: 6, maxWidth: 140 } as const;
 const DIVIDER_LAYOUT = { height: 1, marginLeft: 20 } as const;
+const FOLDER_DIVIDER_LAYOUT = { height: 1, marginLeft: 46 } as const;
 const OPACITY_FULL_STYLE = { opacity: 1 } as const;
 const OPACITY_DIM_STYLE = { opacity: 0.55 } as const;
 const FADE_OPACITY = 0.55;
@@ -270,6 +281,7 @@ export interface ThreadRowContext {
   readonly searchMatch: EnvironmentThreadSearchMatch | undefined;
   readonly searchQuery: string;
   readonly rowLayout: SidebarRowLayout;
+  readonly folderRowLayout: SidebarRowLayout;
   readonly selected: boolean;
   /** The list is the sidebar of an expanded split view, on the drawer surface. */
   readonly sidebarPane: boolean;
@@ -547,7 +559,9 @@ type CardContext = Pick<
   | "searchQuery"
   | "rowLayout"
   | "selected"
->;
+> & {
+  readonly folderRowLayout?: SidebarRowLayout;
+};
 
 type ThreadPrBadge = NonNullable<ReturnType<typeof threadPrBadge>>;
 
@@ -563,6 +577,7 @@ interface ThreadCardProps {
   readonly thread: EnvironmentThreadShell;
   readonly wokeAt: string | null;
   readonly pinned: boolean;
+  readonly inFolder?: boolean;
   readonly hasQueuedMessages: boolean;
   readonly timeLabel: string;
   readonly context: CardContext;
@@ -659,7 +674,9 @@ export function threadCardLines(props: ThreadCardProps, theme: Theme, m: Message
     (card.showsWoke ? theme.warningForeground : (card.entry?.color(theme) ?? tone.time));
   return (
     <ThreadRowLines
-      layout={context.rowLayout}
+      layout={
+        props.inFolder && context.folderRowLayout ? context.folderRowLayout : context.rowLayout
+      }
       content={{
         tone,
         environmentId: thread.environmentId,
@@ -757,7 +774,13 @@ export function threadCardLines(props: ThreadCardProps, theme: Theme, m: Message
       error={threadCardError(thread, card.status, theme, tone)}
       belowTitle={
         context.searchMatch === undefined ? undefined : (
-          <View layout={project === null ? SEARCH_FLUSH_LAYOUT : SEARCH_INSET_LAYOUT}>
+          <View
+            layout={
+              project === null || props.inFolder === true
+                ? SEARCH_FLUSH_LAYOUT
+                : SEARCH_INSET_LAYOUT
+            }
+          >
             <SearchMatchExcerpt
               match={context.searchMatch}
               query={context.searchQuery}
@@ -788,6 +811,7 @@ function defaultThreadCard(
   const fadeOpacity = card.fade ? FADE_OPACITY : 1;
   const fadeStyle = card.fade ? OPACITY_DIM_STYLE : OPACITY_FULL_STYLE;
   const project = context.project;
+  const showProjectIcon = project !== null && props.inFolder !== true;
   const hasStatus = card.showsWoke || card.entry !== undefined;
   const tone = props.tone ?? themeRowStyles(theme).screenTone;
   const statusColor =
@@ -797,7 +821,7 @@ function defaultThreadCard(
   return (
     <>
       <View layout={TOP_ROW_LAYOUT}>
-        {project === null ? null : (
+        {!showProjectIcon ? null : (
           <View layout={PROJECT_ICON_WRAP_LAYOUT}>
             <ProjectFavicon
               environmentId={thread.environmentId}
@@ -880,7 +904,7 @@ function defaultThreadCard(
         </View>
       </View>
       {context.searchMatch === undefined ? null : (
-        <View layout={project === null ? SEARCH_FLUSH_LAYOUT : SEARCH_INSET_LAYOUT}>
+        <View layout={showProjectIcon ? SEARCH_INSET_LAYOUT : SEARCH_FLUSH_LAYOUT}>
           <SearchMatchExcerpt
             match={context.searchMatch}
             query={context.searchQuery}
@@ -890,7 +914,7 @@ function defaultThreadCard(
           />
         </View>
       )}
-      <View layout={project === null ? SUB_ROW_FLUSH_LAYOUT : SUB_ROW_INSET_LAYOUT}>
+      <View layout={showProjectIcon ? SUB_ROW_INSET_LAYOUT : SUB_ROW_FLUSH_LAYOUT}>
         {error !== null ? (
           <Text
             fontSize={13}
@@ -1286,6 +1310,7 @@ function ThreadListRowView(props: ThreadRowData) {
     : context.selected
       ? rowStyles.sidebarSelectedTone
       : rowStyles.sidebarTone;
+  const inFolder = item.item.inFolder;
   const usesCustomLayout =
     variant === "card" &&
     !isDefaultSidebarRowLayout(context.rowLayout, MOBILE_DEFAULT_STORED_LAYOUT);
@@ -1295,12 +1320,23 @@ function ThreadListRowView(props: ThreadRowData) {
     !context.rowLayout.hidden.some((token) => token.id === "issues");
   const body =
     variant === "card" ? (
-      <View layout={sidebarPane ? SIDEBAR_CARD_CONTAINER_LAYOUT : CARD_CONTAINER_LAYOUT}>
+      <View
+        layout={
+          sidebarPane
+            ? inFolder
+              ? SIDEBAR_FOLDER_CARD_CONTAINER_LAYOUT
+              : SIDEBAR_CARD_CONTAINER_LAYOUT
+            : inFolder
+              ? FOLDER_CARD_CONTAINER_LAYOUT
+              : CARD_CONTAINER_LAYOUT
+        }
+      >
         {(usesCustomLayout ? threadCardLines : defaultThreadCard)(
           {
             thread,
             wokeAt: item.item.wokeAt,
             pinned: item.item.pinned,
+            inFolder,
             hasQueuedMessages: item.hasQueuedMessages,
             timeLabel: item.timeLabel,
             context,
@@ -1397,7 +1433,10 @@ function ThreadListRowView(props: ThreadRowData) {
     >
       {body}
       {variant === "card" && item.showTrailingDivider && !sidebarPane ? (
-        <View layout={DIVIDER_LAYOUT} style={rowStyles.dividerBg} />
+        <View
+          layout={inFolder ? FOLDER_DIVIDER_LAYOUT : DIVIDER_LAYOUT}
+          style={rowStyles.dividerBg}
+        />
       ) : null}
     </Pressable>
   );

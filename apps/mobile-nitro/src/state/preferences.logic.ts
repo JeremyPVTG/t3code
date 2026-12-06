@@ -265,6 +265,8 @@ const Preferences = Schema.Struct({
   pullRequestSavedViews: Schema.Array(PullRequestSavedView),
   issueSavedViews: Schema.Array(IssueSavedView),
   workingShelfEnabled: Schema.Boolean,
+  /** Folds active threads into project folders, like the web client's `boringSidebarEnabled`. */
+  boringSidebarEnabled: Schema.Boolean,
   useLastProjectForNewThreads: Schema.Boolean,
   lastThreadProject: Schema.NullOr(ThreadProjectRef),
   navigationTabOrder: Schema.Array(NavigationTabSchema),
@@ -274,6 +276,8 @@ const Preferences = Schema.Struct({
   threadListWorkingShelfExpanded: Schema.Boolean,
   threadListSnoozedShelfExpanded: Schema.Boolean,
   threadListSettledShelfExpanded: Schema.Boolean,
+  /** Keys of the project folders the boring thread list shows closed. */
+  threadListCollapsedProjectFolders: Schema.Array(Schema.String),
   /** Accounts that chose "Don't show this again" on the post-sign-in T3 Connect sheet. */
   connectOnboardingOptOutAccounts: Schema.Array(Schema.String),
   /** The chosen question kind filter on the Workflows Needs-you tab. */
@@ -313,6 +317,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   pullRequestSavedViews: [],
   issueSavedViews: [],
   workingShelfEnabled: true,
+  boringSidebarEnabled: false,
   useLastProjectForNewThreads: true,
   lastThreadProject: null,
   navigationTabOrder: [],
@@ -322,6 +327,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   threadListWorkingShelfExpanded: false,
   threadListSnoozedShelfExpanded: false,
   threadListSettledShelfExpanded: false,
+  threadListCollapsedProjectFolders: [],
   connectOnboardingOptOutAccounts: [],
   workflowQuestionKind: null,
   hostPressureDismissals: [],
@@ -433,6 +439,11 @@ export function decodePreferences(raw: string | undefined): Preferences {
       record.workingShelfEnabled,
       DEFAULT_PREFERENCES.workingShelfEnabled,
     ),
+    boringSidebarEnabled: fieldOr(
+      Schema.Boolean,
+      record.boringSidebarEnabled,
+      DEFAULT_PREFERENCES.boringSidebarEnabled,
+    ),
     useLastProjectForNewThreads: fieldOr(
       Schema.Boolean,
       record.useLastProjectForNewThreads,
@@ -466,6 +477,11 @@ export function decodePreferences(raw: string | undefined): Preferences {
       record.threadListSettledShelfExpanded,
       DEFAULT_PREFERENCES.threadListSettledShelfExpanded,
     ),
+    threadListCollapsedProjectFolders: Array.isArray(record.threadListCollapsedProjectFolders)
+      ? record.threadListCollapsedProjectFolders.filter(
+          (key): key is string => typeof key === "string",
+        )
+      : DEFAULT_PREFERENCES.threadListCollapsedProjectFolders,
     connectOnboardingOptOutAccounts: fieldOr(
       Schema.Array(Schema.String),
       record.connectOnboardingOptOutAccounts,

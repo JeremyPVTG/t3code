@@ -289,6 +289,11 @@ export function withoutSidebarRowItem(
   return moveSidebarRowToken(layout, id, "hidden", Number.POSITIVE_INFINITY);
 }
 
+/** Hides project icon and name on rows already nested under a project folder header. */
+export function folderThreadRowLayout(layout: SidebarRowLayout): SidebarRowLayout {
+  return withoutSidebarRowItem(withoutSidebarRowItem(layout, "projectIcon"), "projectName");
+}
+
 export type SidebarRowVisibleLine = Exclude<SidebarRowLine, "hidden">;
 
 /**

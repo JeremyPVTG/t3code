@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { sortInboxThreadsByReturn } from "@t3tools/client-runtime/state/thread-inbox";
+import {
+  sortInboxThreadsByReturn,
+  sortWorkingThreadsBySend,
+} from "@t3tools/client-runtime/state/thread-inbox";
 import {
   getThreadListV2OrderedSection,
   THREAD_LIST_SETTLED_INITIAL_COUNT,
@@ -200,6 +203,7 @@ export function ThreadArrangementSheet() {
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
   const workingShelfEnabled = useAtomValue(preferencesAtom, (prefs) => prefs.workingShelfEnabled);
+  const boringSidebarEnabled = useAtomValue(preferencesAtom, (prefs) => prefs.boringSidebarEnabled);
   const now = useThreadListNow(threads);
   const [expanded, setExpanded] = useState({ snoozed: false, settled: false });
   const [settledVisibleCount, setSettledVisibleCount] = useState(THREAD_LIST_SETTLED_INITIAL_COUNT);
@@ -220,17 +224,21 @@ export function ThreadArrangementSheet() {
     );
     return {
       pinned,
-      active: workingShelfEnabled
-        ? sortInboxThreadsByReturn(active, threadListInboxReturns.returnedAt)
-        : active,
+      // The boring list orders active threads by send and the Working list by return.
+      active: boringSidebarEnabled
+        ? sortWorkingThreadsBySend(active)
+        : workingShelfEnabled
+          ? sortInboxThreadsByReturn(active, threadListInboxReturns.returnedAt)
+          : active,
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, configs, now, pendingOrder, workingShelfEnabled]);
+  }, [threads, configs, now, pendingOrder, workingShelfEnabled, boringSidebarEnabled]);
 
   const visibleSettled = sections.settled.slice(0, settledVisibleCount);
   const settledCount = sections.settled.length;
 
+  const activeReorderDisabled = workingShelfEnabled || boringSidebarEnabled;
   const planners = useMemo(() => {
     const planner = (section: "pinned" | "active") =>
       createThreadMovePlanner({
@@ -240,12 +248,10 @@ export function ThreadArrangementSheet() {
         reorderableEnvironmentIds:
           section === "pinned"
             ? listEnvironments.pinReorderEnvironmentIds
-            : workingShelfEnabled
-              ? new Set()
-              : listEnvironments.activeReorderEnvironmentIds,
+            : listEnvironments.activeReorderEnvironmentIds,
       });
     return { pinned: planner("pinned"), active: planner("active") };
-  }, [sections, threads, listEnvironments, workingShelfEnabled]);
+  }, [sections, threads, listEnvironments]);
 
   const rows = useMemo(() => {
     const result: Row[] = [];
@@ -272,7 +278,7 @@ export function ThreadArrangementSheet() {
   const previewRef = useRef<ViewRef | null>(null);
   const drag = useRef<Drag | null>(null);
   const [preview, setPreview] = useState<Drag | null>(null);
-  const latest = useRef({ rows, planners, configs });
+  const latest = useRef({ rows, planners, configs, activeReorderDisabled });
   const orderVersion = rows
     .map(
       (row) => `${row.key}:${row.height}:${row.thread?.pinOrderKey}:${row.thread?.activeOrderKey}`,
@@ -280,7 +286,7 @@ export function ThreadArrangementSheet() {
     .join("|");
 
   useLayoutEffect(() => {
-    latest.current = { rows, planners, configs };
+    latest.current = { rows, planners, configs, activeReorderDisabled };
     if (drag.current !== null && drag.current.orderVersion !== orderVersion) {
       drag.current = null;
     }
@@ -332,6 +338,17 @@ export function ThreadArrangementSheet() {
           latest.current.configs.has(current.thread.environmentId)
         ) {
           destination = { section: "settled", targetId: null, placement: "before" };
+        }
+      } else if (target.section === "active" && latest.current.activeReorderDisabled) {
+        if (current.sourceSection !== "active") {
+          const intoActive: Destination = {
+            section: "active",
+            targetId: null,
+            placement: "before",
+          };
+          if (latest.current.planners.active(keyOf(current.thread), intoActive) !== null) {
+            destination = intoActive;
+          }
         }
       } else if (
         latest.current.planners[target.section](keyOf(current.thread), candidate) !== null
@@ -429,7 +446,7 @@ export function ThreadArrangementSheet() {
             {rows.map((item) => {
               const thread = item.thread;
               const planner =
-                item.section === "pinned" || item.section === "active"
+                item.section === "pinned" || (item.section === "active" && !activeReorderDisabled)
                   ? planners[item.section]
                   : null;
               const configLoaded = thread ? configs.has(thread.environmentId) : false;

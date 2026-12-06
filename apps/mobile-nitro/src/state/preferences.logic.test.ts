@@ -28,6 +28,8 @@ describe("decodePreferences", () => {
           toolCallVisibility: "zen",
           baseFontSize: 99,
           codeWordBreak: true,
+          boringSidebarEnabled: true,
+          threadListCollapsedProjectFolders: ["project:a", 42, "project:b"],
         }),
       ),
     ).toEqual({
@@ -38,6 +40,8 @@ describe("decodePreferences", () => {
       toolCallVisibility: "zen",
       baseFontSize: 22,
       codeWordBreak: true,
+      boringSidebarEnabled: true,
+      threadListCollapsedProjectFolders: ["project:a", "project:b"],
     });
   });
 
@@ -87,6 +91,7 @@ describe("decodePreferences", () => {
         },
       ],
       workingShelfEnabled: false,
+      boringSidebarEnabled: true,
       useLastProjectForNewThreads: false,
       lastThreadProject: { environmentId: "env-1", projectId: "proj-1" },
       navigationTabOrder: ["threads", "issues", "pullRequests", "usage"],
@@ -102,6 +107,7 @@ describe("decodePreferences", () => {
       threadListWorkingShelfExpanded: true,
       threadListSnoozedShelfExpanded: true,
       threadListSettledShelfExpanded: false,
+      threadListCollapsedProjectFolders: ["repo:github.com/t3/code"],
       connectOnboardingOptOutAccounts: ["user_1"],
       workflowQuestionKind: "approval",
       hostPressureDismissals: [

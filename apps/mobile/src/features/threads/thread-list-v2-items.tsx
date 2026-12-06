@@ -51,6 +51,9 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Menu } from "../../components/ui/Menu";
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
+import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
+import type { ProjectFolderDot } from "@t3tools/client-runtime/state/thread-list";
+import type { HomeProjectScope } from "../home/homeThreadList";
 import {
   ProviderIcon,
   ProviderInstanceIcon,
@@ -506,6 +509,170 @@ export const ThreadListV2SettledShelfHeader = memo(function ThreadListV2SettledS
   return <ThreadListV2ShelfHeader {...props} kind="settled" />;
 });
 
+const FOLDER_DOT_CLASS_NAME = {
+  attention: "bg-warning-foreground",
+  failed: "bg-adaptive-rose-600-400",
+  unread: "bg-adaptive-emerald-600-400",
+  working: "bg-adaptive-sky-600-400",
+} as const satisfies Record<ProjectFolderDot, string>;
+
+const FOLDER_DOT_LABEL = {
+  attention: msg({ context: "project folder status, read after its name" })`, needs you`,
+  failed: msg({ context: "project folder status, read after its name" })`, failed`,
+  unread: msg({ context: "project folder status, read after its name" })`, done`,
+  working: msg({ context: "project folder status, read after its name" })`, working`,
+} as const;
+
+/**
+ * A project folder in the boring thread list. It reads like a shelf header: a count while
+ * closed, a chevron, and a status dot whenever threads it does not list need you.
+ */
+export const ThreadListV2ProjectFolderHeader = memo(
+  function ThreadListV2ProjectFolderHeader(props: {
+    readonly scope: HomeProjectScope;
+    readonly collapsed: boolean;
+    readonly hiddenCount: number;
+    readonly dot: ProjectFolderDot | null;
+    readonly disabled?: boolean;
+    readonly pane?: "screen" | "sidebar";
+    readonly onToggle: (folderKey: string) => void;
+    /** Left out for a folder no thread can start in. */
+    readonly onNewThread?: ((scope: HomeProjectScope) => void) | undefined;
+  }) {
+    const gt = useGT();
+    const m = useMessages();
+    const { scope, onNewThread } = props;
+    const project = scope.representative;
+    const sidebarPane = props.pane === "sidebar";
+    const mutedTextClassName = sidebarPane
+      ? "text-drawer-foreground-muted"
+      : "text-foreground-muted";
+    const mutedTintClassName = sidebarPane
+      ? "accent-drawer-foreground-muted"
+      : "accent-foreground-muted";
+    return (
+      <View className="mt-2">
+        <Pressable
+          accessibilityLabel={`${scope.title}${props.dot ? m(FOLDER_DOT_LABEL[props.dot]) : ""}`}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: props.disabled, expanded: !props.collapsed }}
+          className={cn("min-h-10 flex-row items-center gap-2", sidebarPane ? "px-3" : "px-5")}
+          disabled={props.disabled}
+          onPress={() => props.onToggle(scope.key)}
+          style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+        >
+          <ProjectFavicon
+            environmentId={project.environmentId}
+            faviconPath={project.faviconPath}
+            projectIcon={project.projectIcon}
+            size={18}
+            projectTitle={project.title}
+            workspaceRoot={project.workspaceRoot}
+            fallbackProjects={groupIconFallbacks(scope.projects, project)}
+          />
+          <Text
+            className={cn(
+              "min-w-0 flex-1 text-sm font-t3-medium",
+              sidebarPane ? "text-drawer-foreground" : "text-foreground",
+            )}
+            numberOfLines={1}
+          >
+            {scope.title}
+          </Text>
+          {props.dot ? (
+            <View className={cn("h-1.5 w-1.5 rounded-full", FOLDER_DOT_CLASS_NAME[props.dot])} />
+          ) : null}
+          {props.collapsed && props.hiddenCount > 0 ? (
+            <Text className={cn("shrink-0 text-xs tabular-nums", mutedTextClassName)}>
+              {props.hiddenCount}
+            </Text>
+          ) : null}
+          {/* Keeps the name and count clear of the new-thread button, which sits over the row. */}
+          {onNewThread ? <View className="w-8" /> : null}
+          <SymbolView
+            name="chevron.down"
+            size={12}
+            tintColorClassName={mutedTintClassName}
+            type="monochrome"
+            style={{ transform: [{ rotate: props.collapsed ? "-90deg" : "0deg" }] }}
+          />
+        </Pressable>
+        {/* A sibling of the folder button, left of its chevron: VoiceOver cannot focus a button inside another. */}
+        {onNewThread ? (
+          <Pressable
+            accessibilityLabel={gt`New thread in ${{ project: scope.title }}`}
+            accessibilityRole="button"
+            className={cn(
+              "absolute top-0 h-10 w-10 items-center justify-center",
+              sidebarPane ? "right-8" : "right-10",
+            )}
+            onPress={() => onNewThread(scope)}
+            style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+          >
+            <SymbolView
+              name="plus"
+              size={15}
+              tintColorClassName={mutedTintClassName}
+              type="monochrome"
+            />
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  },
+);
+
+/** Shows a folder's hidden threads, or with none hidden folds it back to its preview. */
+export const ThreadListV2ProjectFolderMoreRow = memo(
+  function ThreadListV2ProjectFolderMoreRow(props: {
+    readonly folderKey: string;
+    readonly hiddenCount: number;
+    readonly pane?: "screen" | "sidebar";
+    readonly onPress: (folderKey: string) => void;
+  }) {
+    const gt = useGT();
+    const sidebarPane = props.pane === "sidebar";
+    const count = props.hiddenCount;
+    const label =
+      count > 0
+        ? gt`${plural(
+            { count },
+            { one: part`Show ${{ count }} more`, other: part`Show ${{ count }} more` },
+          )}`
+        : gt`Show less`;
+    return (
+      <Pressable
+        accessibilityLabel={label}
+        accessibilityRole="button"
+        onPress={() => props.onPress(props.folderKey)}
+        className={cn(
+          "min-h-9 flex-row items-center gap-2.5",
+          sidebarPane ? "pl-[38px] pr-3" : "pl-[46px] pr-5",
+        )}
+        style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+      >
+        <SymbolView
+          name="chevron.down"
+          size={14}
+          tintColorClassName={
+            sidebarPane ? "accent-drawer-foreground-muted" : "accent-foreground-muted"
+          }
+          type="monochrome"
+          style={{ transform: [{ rotate: count > 0 ? "0deg" : "180deg" }] }}
+        />
+        <Text
+          className={cn(
+            "min-w-0 flex-1 text-sm",
+            sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-muted",
+          )}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  },
+);
+
 export const ThreadListV2ShowMoreRow = memo(function ThreadListV2ShowMoreRow(props: {
   readonly pane?: "screen" | "sidebar";
   readonly hiddenCount: number;
@@ -876,6 +1043,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly hasQueuedMessages?: boolean;
   readonly snoozed?: boolean;
   readonly pinned?: boolean;
+  readonly inFolder?: boolean;
   readonly wokeAt: string | null;
   readonly snoozeWakeLabelText?: string;
   readonly timeLabel: string;
@@ -962,6 +1130,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   } = props;
   const snoozedRow = props.snoozed === true;
   const pinnedRow = props.pinned === true;
+  const inFolder = props.inFolder === true;
   const dormant = useSwipeRowDormant(props.activationKey);
 
   const selectThread = () => onSelectThread(thread);
@@ -1770,15 +1939,23 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           close();
           selectThread();
         }}
-        style={rowAppearance.cardStyle}
+        style={
+          inFolder && sidebarPane && rowAppearance.cardStyle
+            ? { ...rowAppearance.cardStyle, paddingLeft: 38 }
+            : rowAppearance.cardStyle
+        }
       >
         {sidebarPane ? (
           fadedCardContent
         ) : (
           <View>
-            <View className={THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME}>{fadedCardContent}</View>
+            <View
+              className={inFolder ? "pl-[46px] pr-5 py-2.5" : THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME}
+            >
+              {fadedCardContent}
+            </View>
             {THREAD_LIST_V2_ROW_DIVIDERS && props.showTrailingDivider !== false ? (
-              <View className="ml-5 h-px bg-border-subtle" />
+              <View className={cn("h-px bg-border-subtle", inFolder ? "ml-[46px]" : "ml-5")} />
             ) : null}
           </View>
         )}

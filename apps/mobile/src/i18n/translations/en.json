@@ -13324,5 +13324,14 @@
   "83eb023509d8d7e6": "Videos over 50 MB cannot be shared directly. Save it to Photos instead, or share a temporary link (recipients must be able to reach this server).",
   "9c628cb3fde9da73": "Videos over 50 MB cannot be shared directly. Save it to your device instead, or share a temporary link (recipients must be able to reach this server).",
   "c8e72948aaef7156": "Saved",
-  "d7607321ec3bd1a8": "Save"
+  "d7607321ec3bd1a8": "Save",
+  "ccc1e5c173b087a2": "Boring sidebar (group by project)",
+  "305873990baf4738": "Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",
+  "d8869422c5aa73ba": "boring sidebar",
+  "389e6062b31e2e28": "group by project",
+  "d9de4536f5f3e2f0": "project folders",
+  "7737f15cc36390b8": ", needs you",
+  "47b0ec14afc8d78e": ", failed",
+  "d65c42826207b5ea": ", done",
+  "ed6d7d499e49f776": ", working"
 }

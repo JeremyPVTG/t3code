@@ -11,6 +11,8 @@ import {
   THREAD_LIST_SETTLED_PAGE_COUNT,
   threadListInboxReturns,
   threadListV2LayoutTime,
+  type ProjectFolderDot,
+  type ThreadListV2ProjectFolders,
   type ThreadListV2ThreadListItem,
 } from "@t3tools/client-runtime/state/thread-list";
 import { computeThreadMoveAvailability } from "@t3tools/client-runtime/state/thread-order";
@@ -32,10 +34,12 @@ import {
   homeProjectIconFallbacksByKey,
   resolveHomeProjectFilterScope,
   sortHomeProjectScopes,
+  type HomeProjectScope,
 } from "@t3tools/client-runtime/state/home-project-scopes";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { createThreadRowProviderInstanceResolver } from "@t3tools/client-runtime/state/thread-provider-instance";
 import {
+  folderThreadRowLayout,
   MOBILE_DEFAULT_STORED_LAYOUT,
   resolveSidebarRowLayout,
   withoutSidebarRowItem,
@@ -69,6 +73,7 @@ import {
   markLiveThreadShellSubmitted,
 } from "../../platform/startupTrace.ts";
 import type { DetailRoutes } from "../../routes.ts";
+import { beginNewChat, selectNewChatProject } from "../../state/newChat.ts";
 import { preferencesAtom, readPreferences, savePreferences } from "../../state/preferences.ts";
 import {
   environmentOperateScopesAtom,
@@ -98,7 +103,11 @@ import {
 import { useTheme } from "../../ui/theme.ts";
 import { isListScrolling, waitForScrollIdle } from "../../ui/uikit.ts";
 import { HostPressurePill } from "./HostPressurePill.tsx";
-import { openAppLink, useSelectedSplitDetail } from "../../navigation/rootNavigation.ts";
+import {
+  openAppLink,
+  openNewChatWithDraft,
+  useSelectedSplitDetail,
+} from "../../navigation/rootNavigation.ts";
 import { selectSplitDetail, useIsSplitExpanded, useSplitRole } from "../../navigation/splitView.ts";
 import {
   nextEnvironmentId,
@@ -106,7 +115,14 @@ import {
   useHardwareKeyboardCommand,
 } from "../keyboard/hardwareKeyboardCommands.ts";
 import { PendingTaskRow } from "./PendingTaskRow.tsx";
-import { HomeEmptyState, ListEmptyCard, ShelfHeader, ShowMoreRow } from "./ThreadListParts.tsx";
+import {
+  HomeEmptyState,
+  ListEmptyCard,
+  ProjectFolderHeader,
+  ProjectFolderMoreRow,
+  ShelfHeader,
+  ShowMoreRow,
+} from "./ThreadListParts.tsx";
 import {
   rememberActiveThreadSearch,
   rememberThreadSearch,
@@ -128,6 +144,7 @@ type ShelfKind = "working" | "snoozed" | "settled";
 type Rows = {
   chips: { readonly groups: ReadonlyArray<FilterGroup | ChipButton> };
   thread: ThreadRowData;
+  threadFolder: ThreadRowData;
   threadSlim: ThreadRowData;
   pending: {
     readonly task: PendingTask;
@@ -135,6 +152,21 @@ type Rows = {
     readonly environmentLabel: string | null;
     readonly machine: EnvironmentMachineKind | undefined;
     readonly projectIconFallbacks: ReadonlyArray<EnvironmentProject> | undefined;
+    readonly sidebarPane: boolean;
+  };
+  projectFolder: {
+    readonly scope: HomeProjectScope;
+    readonly collapsed: boolean;
+    readonly hiddenCount: number;
+    readonly dot: ProjectFolderDot | null;
+    readonly newThreadProjectKey?: string;
+    readonly sidebarPane: boolean;
+    readonly onToggle: () => void;
+    readonly onNewThread?: () => void;
+  };
+  projectFolderMore: {
+    readonly hiddenCount: number;
+    readonly onPress: () => void;
     readonly sidebarPane: boolean;
   };
   shelf: {
@@ -161,6 +193,7 @@ const SHELF_PREFERENCE = {
 const renderers: ListRenderers<Rows> = {
   chips: ({ item }) => <MenuChips groups={item.data.groups} inset={20} />,
   thread: ({ item }) => <ThreadListRow {...item.data} />,
+  threadFolder: ({ item }) => <ThreadListRow {...item.data} />,
   threadSlim: ({ item }) => <ThreadListRow {...item.data} />,
   pending: ({ item }) => (
     <PendingTaskRow
@@ -169,6 +202,24 @@ const renderers: ListRenderers<Rows> = {
       environmentLabel={item.data.environmentLabel}
       machine={item.data.machine}
       projectIconFallbacks={item.data.projectIconFallbacks}
+      sidebarPane={item.data.sidebarPane}
+    />
+  ),
+  projectFolder: ({ item }) => (
+    <ProjectFolderHeader
+      scope={item.data.scope}
+      collapsed={item.data.collapsed}
+      hiddenCount={item.data.hiddenCount}
+      dot={item.data.dot}
+      sidebarPane={item.data.sidebarPane}
+      onToggle={item.data.onToggle}
+      {...(item.data.onNewThread ? { onNewThread: item.data.onNewThread } : {})}
+    />
+  ),
+  projectFolderMore: ({ item }) => (
+    <ProjectFolderMoreRow
+      hiddenCount={item.data.hiddenCount}
+      onPress={item.data.onPress}
       sidebarPane={item.data.sidebarPane}
     />
   ),
@@ -197,6 +248,7 @@ const sameThreadRow = (left: { data: ThreadRowData }, right: { data: ThreadRowDa
 const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]> = {
   chips: (left, right) => left.key === right.key,
   thread: sameThreadRow,
+  threadFolder: sameThreadRow,
   threadSlim: sameThreadRow,
   pending: (left, right) =>
     left.data.task === right.data.task &&
@@ -205,6 +257,16 @@ const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]
     left.data.machine === right.data.machine &&
     left.data.sidebarPane === right.data.sidebarPane &&
     sameProjects(left.data.projectIconFallbacks, right.data.projectIconFallbacks),
+  projectFolder: (left, right) =>
+    left.data.scope === right.data.scope &&
+    left.data.collapsed === right.data.collapsed &&
+    left.data.hiddenCount === right.data.hiddenCount &&
+    left.data.dot === right.data.dot &&
+    left.data.sidebarPane === right.data.sidebarPane &&
+    left.data.newThreadProjectKey === right.data.newThreadProjectKey,
+  projectFolderMore: (left, right) =>
+    left.data.hiddenCount === right.data.hiddenCount &&
+    left.data.sidebarPane === right.data.sidebarPane,
   shelf: (left, right) =>
     left.data.count === right.data.count &&
     left.data.expanded === right.data.expanded &&
@@ -575,7 +637,47 @@ function ChatsContent() {
 
   const now = useThreadListNow(threads);
   const layoutTime = threadListV2LayoutTime({ threads, now, searchQuery: query });
-  const workingShelfEnabled = preferences.workingShelfEnabled;
+  const boringSidebarEnabled = preferences.boringSidebarEnabled;
+  // Folders already separate the work, so the boring thread list has no Working shelf.
+  const workingShelfEnabled = preferences.workingShelfEnabled && !boringSidebarEnabled;
+  // Working and boring lists order active threads themselves, so they cannot be moved.
+  const activeReorderEnabled = !workingShelfEnabled && !boringSidebarEnabled;
+  const collapsedProjectFolderKeys = useMemo(
+    () => new Set(preferences.threadListCollapsedProjectFolders),
+    [preferences.threadListCollapsedProjectFolders],
+  );
+  const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const folderScopes = useMemo(() => {
+    if (!boringSidebarEnabled) return null;
+    if (projectScope !== null) return [projectScope];
+    const sorted = sortHomeProjectScopes({
+      scopes: projectScopes,
+      threads,
+      pendingTasks: [],
+      projectSortOrder: "updated_at",
+    });
+    return [...pickableProjectGroups(sorted), ...sorted.filter((scope) => scope.archived)];
+  }, [boringSidebarEnabled, projectScope, projectScopes, threads]);
+  const folderScopeByKey = useMemo(
+    () => new Map((folderScopes ?? []).map((scope) => [scope.key, scope] as const)),
+    [folderScopes],
+  );
+  const projectFolders = useMemo(
+    (): ThreadListV2ProjectFolders | null =>
+      folderScopes === null
+        ? null
+        : {
+            groups: folderScopes.map((scope) => ({
+              key: scope.key,
+              memberProjectRefs: scope.projectRefs,
+              // A filtered or pinned project keeps its folder, so a thread can start in it.
+              keepEmpty: projectScope !== null || (scope.pinned && !scope.archived),
+            })),
+            collapsedKeys: collapsedProjectFolderKeys,
+            showAllKeys: showAllFolderKeys,
+          },
+    [folderScopes, projectScope, collapsedProjectFolderKeys, showAllFolderKeys],
+  );
   // A thread can stop working when the threads change, or when its exit grace expires.
   const inboxVersion = useSyncExternalStore(
     threadListInboxReturns.subscribe,
@@ -592,7 +694,7 @@ function ChatsContent() {
     activeReorderEnvironmentIds,
   } = listEnvironments;
   const moveAvailability = useMemo(() => {
-    const sections = workingShelfEnabled ? (["pinned"] as const) : (["pinned", "active"] as const);
+    const sections = activeReorderEnabled ? (["pinned", "active"] as const) : (["pinned"] as const);
     return new Map(
       sections.flatMap((section) => [
         ...computeThreadMoveAvailability({
@@ -613,7 +715,7 @@ function ChatsContent() {
       ]),
     );
   }, [
-    workingShelfEnabled,
+    activeReorderEnabled,
     threads,
     pinReorderEnvironmentIds,
     activeReorderEnvironmentIds,
@@ -646,6 +748,7 @@ function ChatsContent() {
         now: layoutTime,
         workingShelfEnabled,
         workingShelfExpanded,
+        projectFolders,
         inboxReturnAt: inbox.returnedAt,
         isWorking: inbox.isWorking,
         snoozedShelfExpanded,
@@ -668,9 +771,11 @@ function ChatsContent() {
       layoutTime,
       workingShelfEnabled,
       workingShelfExpanded,
+      projectFolders,
       inbox,
       snoozedShelfExpanded,
       settledShelfExpanded,
+      selectedThreadKey,
     ],
   );
   const pendingTasks = useMemo(() => {
@@ -693,6 +798,7 @@ function ChatsContent() {
       buildThreadListV2ListItems({
         items: layout.items,
         pendingTasks,
+        projectFolders: layout.projectFolders,
         workingCount: layout.workingCount,
         workingShelfExpanded,
         workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
@@ -739,6 +845,7 @@ function ChatsContent() {
       ),
     [preferences.threadRowLayout],
   );
+  const folderRowLayout = useMemo(() => folderThreadRowLayout(threadRowLayout), [threadRowLayout]);
   const contextFor = useCallback(
     (item: ThreadListV2ThreadListItem): ThreadRowContext => {
       const { thread, pinned } = item.item;
@@ -767,13 +874,14 @@ function ChatsContent() {
           listEnvironments.titleRegenerationEnvironmentIds.has(environmentId),
         reorderSupported: pinned
           ? pinReorderEnvironmentIds.has(environmentId)
-          : !workingShelfEnabled && activeReorderEnvironmentIds.has(environmentId),
+          : activeReorderEnabled && activeReorderEnvironmentIds.has(environmentId),
         // Only rows listed for their messages show one.
         searchMatch: layout.contentOnlyThreadKeys.has(matchKey)
           ? searchMatches.get(matchKey)
           : undefined,
         searchQuery: rowSearchQuery,
         rowLayout: threadRowLayout,
+        folderRowLayout,
         selected: selectedThreadKey === `${environmentId}:${thread.id}`,
         sidebarPane: inSidebar,
       };
@@ -789,12 +897,13 @@ function ChatsContent() {
       settlementEnvironmentIds,
       snoozeEnvironmentIds,
       pinReorderEnvironmentIds,
-      workingShelfEnabled,
+      activeReorderEnabled,
       activeReorderEnvironmentIds,
       layout.contentOnlyThreadKeys,
       searchMatches,
       rowSearchQuery,
       threadRowLayout,
+      folderRowLayout,
       selectedThreadKey,
       inSidebar,
     ],
@@ -802,6 +911,26 @@ function ChatsContent() {
   const toggleShelf = useCallback((kind: ShelfKind) => {
     const key = SHELF_PREFERENCE[kind];
     void savePreferences({ [key]: !readPreferences()[key] });
+  }, []);
+  const toggleProjectFolder = useCallback((folderKey: string) => {
+    const collapsed = readPreferences().threadListCollapsedProjectFolders;
+    void savePreferences({
+      threadListCollapsedProjectFolders: collapsed.includes(folderKey)
+        ? collapsed.filter((key) => key !== folderKey)
+        : [...collapsed, folderKey],
+    });
+  }, []);
+  const toggleProjectFolderShowAll = useCallback((folderKey: string) => {
+    setShowAllFolderKeys((current) => {
+      const next = new Set(current);
+      if (!next.delete(folderKey)) next.add(folderKey);
+      return next;
+    });
+  }, []);
+  const startNewThreadInProject = useCallback((project: HomeProjectScope["representative"]) => {
+    beginNewChat();
+    selectNewChatProject(project.environmentId, project.id);
+    openNewChatWithDraft();
   }, []);
   const showMoreSettled = useCallback(
     () => setSettledVisibleCount((count) => count + THREAD_LIST_SETTLED_PAGE_COUNT),
@@ -904,7 +1033,12 @@ function ChatsContent() {
       if (entry.type === "v2-thread") {
         includesThread = true;
         listRows.push({
-          type: entry.item.variant === "slim" ? "threadSlim" : "thread",
+          type:
+            entry.item.variant === "slim"
+              ? "threadSlim"
+              : entry.item.inFolder
+                ? "threadFolder"
+                : "thread",
           key: entry.key,
           data: { item: entry, context: contextFor(entry) },
         });
@@ -923,6 +1057,44 @@ function ChatsContent() {
             projectIconFallbacks: projectIconFallbacksByKey.get(
               `${environmentId}:${entry.pendingTask.projectId}`,
             ),
+          },
+        });
+      } else if (entry.type === "v2-project-folder") {
+        const scope = folderScopeByKey.get(entry.folderKey);
+        if (scope === undefined) continue;
+        const newThreadProject = scope.archived
+          ? undefined
+          : [scope.representative, ...scope.projects].find(
+              (project) =>
+                !project.isScratch &&
+                (operateScopes.get(project.environmentId)?.canOperate ?? false),
+            );
+        listRows.push({
+          type: "projectFolder",
+          key: entry.key,
+          data: {
+            scope,
+            collapsed: entry.collapsed,
+            hiddenCount: entry.hiddenCount,
+            dot: entry.dot,
+            sidebarPane: inSidebar,
+            onToggle: () => toggleProjectFolder(entry.folderKey),
+            ...(newThreadProject
+              ? {
+                  newThreadProjectKey: `${newThreadProject.environmentId}:${newThreadProject.id}`,
+                  onNewThread: () => startNewThreadInProject(newThreadProject),
+                }
+              : {}),
+          },
+        });
+      } else if (entry.type === "v2-project-folder-more") {
+        listRows.push({
+          type: "projectFolderMore",
+          key: entry.key,
+          data: {
+            hiddenCount: entry.hiddenCount,
+            sidebarPane: inSidebar,
+            onPress: () => toggleProjectFolderShowAll(entry.folderKey),
           },
         });
       } else {
@@ -993,6 +1165,11 @@ function ChatsContent() {
     labelByEnvironmentId,
     machineByEnvironmentId,
     projectIconFallbacksByKey,
+    operateScopes,
+    folderScopeByKey,
+    toggleProjectFolder,
+    toggleProjectFolderShowAll,
+    startNewThreadInProject,
     toggleShelf,
     emptyTitle,
     emptyDetail,

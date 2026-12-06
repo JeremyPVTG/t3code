@@ -1,11 +1,18 @@
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { presentThreadShell, type EnvironmentThreadShell } from "./models.ts";
+import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   createInboxReturnTracker,
   isThreadWorking,
   sortInboxThreadsByReturn,
 } from "./threadInbox.ts";
+import {
+  buildThreadListV2Items,
+  buildThreadListV2ListItems,
+  threadListV2ListItemsAreEqual,
+} from "./threadListV2.ts";
 import { resolveThreadListStatus } from "./threadStatus.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -185,5 +192,177 @@ describe("resolveThreadListStatus", () => {
         runtime: { ...runtime, status: "idle" as const, lastError: "persisted" },
       }),
     ).toBe("waiting");
+  });
+});
+
+describe("threadListV2 project folders", () => {
+  const NOW = "2026-06-02T00:00:00.000Z";
+  const baseShell = presentThreadShell(environmentId, v2ThreadShell);
+  const alpha = ProjectId.make("alpha");
+  const beta = ProjectId.make("beta");
+  const makeShell = (
+    id: string,
+    projectId: ProjectId,
+    createdAt: string,
+    extra: Partial<EnvironmentThreadShell> = {},
+  ): EnvironmentThreadShell => ({
+    ...baseShell,
+    id: ThreadId.make(id),
+    title: id,
+    projectId,
+    createdAt,
+    updatedAt: createdAt,
+    latestUserMessageAt: createdAt,
+    runtime: null,
+    latestRun: null,
+    pinnedAt: null,
+    settledOverride: null,
+    snoozedUntil: null,
+    archivedAt: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    ...extra,
+  });
+  const running = {
+    status: "running" as const,
+    activeRunId: null,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerName: "Codex",
+    lastError: null,
+    updatedAt: NOW,
+  };
+  const threads = [
+    makeShell("alpha-old", alpha, "2026-06-01T01:00:00.000Z"),
+    makeShell("alpha-new", alpha, "2026-06-01T03:00:00.000Z"),
+    makeShell("beta-working", beta, "2026-06-01T02:00:00.000Z", { runtime: running }),
+    makeShell("beta-asks", beta, "2026-06-01T04:00:00.000Z", {
+      runtime: running,
+      hasPendingApprovals: true,
+    }),
+    makeShell("pinned", alpha, "2026-06-01T00:00:00.000Z", {
+      pinnedAt: "2026-06-01T00:00:00.000Z",
+    }),
+    makeShell("settled", alpha, "2026-06-01T00:00:00.000Z", { settledOverride: "settled" }),
+  ];
+  const groups = [
+    { key: "beta", memberProjectRefs: [{ environmentId, projectId: beta }], keepEmpty: false },
+    { key: "alpha", memberProjectRefs: [{ environmentId, projectId: alpha }], keepEmpty: false },
+    {
+      key: "kept",
+      memberProjectRefs: [{ environmentId, projectId: ProjectId.make("kept") }],
+      keepEmpty: true,
+    },
+    {
+      key: "empty",
+      memberProjectRefs: [{ environmentId, projectId: ProjectId.make("empty") }],
+      keepEmpty: false,
+    },
+  ];
+  const build = (
+    input: {
+      readonly threads?: ReadonlyArray<EnvironmentThreadShell>;
+      readonly collapsed?: ReadonlyArray<string>;
+      readonly showAll?: ReadonlyArray<string>;
+      readonly selectedThreadKey?: string;
+      readonly searchQuery?: string;
+    } = {},
+  ) => {
+    const layout = buildThreadListV2Items({
+      threads: input.threads ?? threads,
+      environmentId: null,
+      searchQuery: input.searchQuery ?? "",
+      now: NOW,
+      workingShelfEnabled: true,
+      projectFolders: {
+        groups,
+        collapsedKeys: new Set(input.collapsed),
+        showAllKeys: new Set(input.showAll),
+      },
+      ...(input.selectedThreadKey === undefined
+        ? {}
+        : { selectedThreadKey: input.selectedThreadKey }),
+    });
+    const listItems = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      projectFolders: layout.projectFolders,
+      settledCount: layout.settledCount,
+      settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+    });
+    const rows = listItems.map((item) =>
+      item.type === "v2-thread"
+        ? item.item.thread.id
+        : item.type === "v2-project-folder"
+          ? `[${item.folderKey}${item.collapsed ? ` closed ${item.hiddenCount} ${item.dot}` : ""}]`
+          : item.type === "v2-project-folder-more"
+            ? `more ${item.hiddenCount}`
+            : item.type,
+    );
+    return { layout, listItems, rows };
+  };
+
+  it("groups active threads into project folders sorted by send and disables Working shelf", () => {
+    const { layout, rows } = build();
+    expect(rows).toEqual([
+      "pinned",
+      "[beta]",
+      "beta-asks",
+      "beta-working",
+      "[alpha]",
+      "alpha-new",
+      "alpha-old",
+      "[kept]",
+      "v2-settled-shelf",
+      "settled",
+    ]);
+    expect(layout.workingCount).toBe(0);
+    expect(layout.items.map((item) => [item.thread.id, item.inFolder])).toEqual([
+      ["pinned", false],
+      ["beta-asks", true],
+      ["beta-working", true],
+      ["alpha-new", true],
+      ["alpha-old", true],
+      ["settled", false],
+    ]);
+  });
+
+  it("collapses with count/dot, previews six threads, keeps search flat, and tracks equality", () => {
+    expect(build({ collapsed: ["beta"] }).rows.slice(0, 3)).toEqual([
+      "pinned",
+      "[beta closed 2 attention]",
+      "[alpha]",
+    ]);
+    expect(
+      build({ collapsed: ["beta"], selectedThreadKey: `${environmentId}:beta-asks` }).rows.slice(
+        0,
+        4,
+      ),
+    ).toEqual(["pinned", "[beta closed 1 working]", "beta-asks", "[alpha]"]);
+    const many = Array.from({ length: 8 }, (_, index) =>
+      makeShell(`alpha-${index}`, alpha, `2026-06-01T0${8 - index}:00:00.000Z`),
+    );
+    const alphaRows = (rows: ReadonlyArray<string>) => rows.slice(rows.indexOf("[alpha]") + 1);
+    expect(alphaRows(build({ threads: many }).rows)).toEqual([
+      "alpha-0",
+      "alpha-1",
+      "alpha-2",
+      "alpha-3",
+      "alpha-4",
+      "alpha-5",
+      "more 2",
+      "[kept]",
+    ]);
+    expect(alphaRows(build({ threads: many, showAll: ["alpha"] }).rows)).toEqual([
+      ...many.map((item) => item.id),
+      "more 0",
+      "[kept]",
+    ]);
+    const search = build({ searchQuery: "alpha" });
+    expect(search.layout.projectFolders).toBeNull();
+    expect(search.layout.items.every((item) => !item.inFolder)).toBe(true);
+    const open = build().listItems;
+    const closed = build({ collapsed: ["beta"] }).listItems;
+    expect(threadListV2ListItemsAreEqual(open[1]!, closed[1]!)).toBe(false);
+    expect(threadListV2ListItemsAreEqual(open[1]!, open[1]!)).toBe(true);
   });
 });

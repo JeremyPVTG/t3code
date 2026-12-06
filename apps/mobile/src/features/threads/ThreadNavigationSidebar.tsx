@@ -71,9 +71,12 @@ import { useThreadListActions } from "../home/useThreadListActions";
 import { useFabScroll } from "../home/FabScrollContext";
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { WorkspaceSidebarColumn } from "../layout/workspace/WorkspaceSidebarColumn";
+import { folderThreadRowLayout } from "@t3tools/client-runtime/thread-row-layout";
 import { useThreadRowLayout } from "./thread-row-layout";
 import {
   ThreadListV2PendingRow,
+  ThreadListV2ProjectFolderHeader,
+  ThreadListV2ProjectFolderMoreRow,
   ThreadListV2Row,
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
@@ -98,6 +101,7 @@ import {
   type ThreadListV2ShelfSpacerItem,
 } from "./thread-list-shelf-anchor";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { useThreadListProjectFolders } from "./use-thread-list-project-folders";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { useThreadSearchHistory } from "../home/useThreadSearchHistory";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
@@ -147,6 +151,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const gt = useGT();
   const searchHistory = useThreadSearchHistory(props.onSearchQueryChange);
   const rowLayout = useThreadRowLayout();
+  const folderRowLayout = useMemo(() => folderThreadRowLayout(rowLayout), [rowLayout]);
   const messages = useMessages();
   const floatingTabsEnabled = useAndroidFloatingTabs();
   const { themeVariables: materialTheme } = useAppearancePreferences();
@@ -294,10 +299,24 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     snoozedShelfExpanded,
     workingShelfEnabled,
     workingShelfExpanded,
+    boringSidebarEnabled,
+    collapsedProjectFolderKeys,
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    toggleProjectFolder,
   } = useThreadListV2ShelfPreferences();
+  const {
+    projectFolders,
+    scopeByKey: folderScopeByKey,
+    toggleShowAll: toggleProjectFolderShowAll,
+  } = useThreadListProjectFolders({
+    enabled: boringSidebarEnabled,
+    projectScopes,
+    threads,
+    filterScope: selectedProjectScope,
+    collapsedKeys: collapsedProjectFolderKeys,
+  });
   const now = useThreadListNow(threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const rowPermissionsByEnvironmentId = useAtomValue(threadRowPermissionsAtom);
@@ -322,6 +341,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     items: threadListV2Items,
     contentOnlyThreadKeys,
     olderSettledShelf,
+    activeReorderEnabled,
   } = useThreadListV2({
     threads: launchingThreads,
     pendingTasks,
@@ -344,6 +364,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     shelfPreferencesLoaded,
     workingShelfEnabled,
     workingShelfExpanded,
+    projectFolders,
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
@@ -395,7 +416,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     }
   };
   // Destructure callback props; capturing all props would invalidate these row-closing handlers on unrelated changes.
-  const { onSelectThread, onOpenThreadPullRequests, searchQuery } = props;
+  const { onSelectThread, onOpenThreadPullRequests, onNewThreadInProject, searchQuery } = props;
   // A row listed for a message match opens the thread at that message, by
   // tap or by shortcut.
   const handleSelectThread = (thread: EnvironmentThreadShell) => {
@@ -437,7 +458,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     listEnvironments,
     rowPermissionsByEnvironmentId,
     threadSearchMatchByKey,
-    workingShelfEnabled,
+    activeReorderEnabled,
+    folderScopeByKey,
     rowLayout,
   };
   useThreadJumpShortcuts(threadListV2Items, handleSelectThread, props.onOpenPendingTask);
@@ -499,13 +521,14 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           rowPermissionsByEnvironmentId.get(thread.environmentId) ?? DEFAULT_THREAD_ROW_PERMISSIONS;
         return (
           <ThreadListV2Row
-            rowLayout={rowLayout}
+            rowLayout={item.item.inFolder ? folderRowLayout : rowLayout}
             onNewThreadOnBranch={props.onNewThreadOnBranch}
             thread={thread}
             variant={item.item.variant}
             hasQueuedMessages={item.hasQueuedMessages}
             snoozed={item.item.snoozed}
             pinned={item.item.pinned}
+            inFolder={item.item.inFolder}
             wokeAt={item.item.wokeAt}
             snoozePresetMinute={item.snoozePresetMinute}
             resolvedSnoozePresets={
@@ -565,7 +588,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             reorderSupported={
               item.item.pinned
                 ? pinReorderEnvironmentIds.has(thread.environmentId)
-                : !workingShelfEnabled && activeReorderEnvironmentIds.has(thread.environmentId)
+                : activeReorderEnabled && activeReorderEnvironmentIds.has(thread.environmentId)
             }
             canMoveUp={item.canMoveUp}
             canMoveDown={item.canMoveDown}
@@ -582,6 +605,41 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           />
         );
       }
+      case "v2-project-folder": {
+        const scope = folderScopeByKey.get(item.folderKey);
+        if (scope === undefined) return null;
+        const newThreadProject = scope.archived
+          ? undefined
+          : [scope.representative, ...scope.projects].find(
+              (project) =>
+                !project.isScratch &&
+                (rowPermissionsByEnvironmentId.get(project.environmentId)?.canOperateThread ??
+                  false),
+            );
+        return (
+          <ThreadListV2ProjectFolderHeader
+            scope={scope}
+            collapsed={item.collapsed}
+            hiddenCount={item.hiddenCount}
+            dot={item.dot}
+            disabled={item.disabled}
+            onToggle={toggleProjectFolder}
+            onNewThread={
+              newThreadProject ? () => onNewThreadInProject(newThreadProject) : undefined
+            }
+            pane="sidebar"
+          />
+        );
+      }
+      case "v2-project-folder-more":
+        return (
+          <ThreadListV2ProjectFolderMoreRow
+            folderKey={item.folderKey}
+            hiddenCount={item.hiddenCount}
+            onPress={toggleProjectFolderShowAll}
+            pane="sidebar"
+          />
+        );
       case "v2-working-shelf":
         return (
           <ThreadListV2WorkingShelfHeader
@@ -714,7 +772,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 estimatedItemSize={64}
                 extraData={listExtraData}
                 getItemType={(item) =>
-                  item.type === "v2-thread" ? `v2-thread:${item.item.variant}` : item.type
+                  item.type === "v2-thread"
+                    ? `v2-thread:${item.item.variant}${item.item.inFolder ? ":folder" : ""}`
+                    : item.type
                 }
                 itemsAreEqual={sidebarItemsAreEqual}
                 keyExtractor={(item) => item.key}
@@ -780,7 +840,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 estimatedItemSize={64}
                 extraData={listExtraData}
                 getItemType={(item) =>
-                  item.type === "v2-thread" ? `v2-thread:${item.item.variant}` : item.type
+                  item.type === "v2-thread"
+                    ? `v2-thread:${item.item.variant}${item.item.inFolder ? ":folder" : ""}`
+                    : item.type
                 }
                 itemsAreEqual={sidebarItemsAreEqual}
                 keyExtractor={(item) => item.key}

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  folderThreadRowLayout,
   insertSidebarRowSpacer,
   MOBILE_DEFAULT_STORED_LAYOUT,
   moveSidebarRowToken,
@@ -34,6 +35,17 @@ describe("stored thread row layouts", () => {
     expect(layout.hidden.map((token) => token.id)).not.toContain("title");
     expect(layout.keepLines).toEqual([]);
     expect(resolveSidebarRowLayout(storedSidebarRowLayout(layout))).toEqual(layout);
+  });
+
+  it("hides project icon and name in folder thread row layouts", () => {
+    const base = resolveSidebarRowLayout(
+      { top: ["projectIcon", "projectName", "title:truncate", "time"] },
+      MOBILE_DEFAULT_STORED_LAYOUT,
+    );
+    const folder = folderThreadRowLayout(base);
+    expect(ids(folder.top)).toEqual(["title", "time"]);
+    expect(ids(folder.hidden)).toContain("projectIcon");
+    expect(ids(folder.hidden)).toContain("projectName");
   });
 });
 
