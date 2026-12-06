@@ -1067,6 +1067,7 @@ function ChatsContent() {
           : [scope.representative, ...scope.projects].find(
               (project) =>
                 !project.isScratch &&
+                project.archivedAt == null &&
                 (operateScopes.get(project.environmentId)?.canOperate ?? false),
             );
         listRows.push({

@@ -613,6 +613,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           : [scope.representative, ...scope.projects].find(
               (project) =>
                 !project.isScratch &&
+                project.archivedAt == null &&
                 (rowPermissionsByEnvironmentId.get(project.environmentId)?.canOperateThread ??
                   false),
             );

@@ -605,6 +605,7 @@ export function HomeScreen(props: HomeScreenProps) {
         : [scope.representative, ...scope.projects].find(
             (project) =>
               !project.isScratch &&
+              project.archivedAt == null &&
               (rowPermissionsByEnvironmentId.get(project.environmentId)?.canOperateThread ?? false),
           );
       return (
