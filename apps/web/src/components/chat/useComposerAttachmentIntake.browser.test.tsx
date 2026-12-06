@@ -17,11 +17,16 @@ import {
 } from "../../composerDraftStore";
 import { questionAttachmentDraftId } from "../../questionAttachments";
 import { readComposerImageBytes } from "./composerAttachmentFiles";
+import { MAX_COMPRESSIBLE_SOURCE_BYTES } from "../../lib/imageCompression";
 import {
   getPreparingComposerImages,
   useSubmitAfterPreparingImages,
 } from "./preparingComposerImages";
-import { useComposerAttachmentIntake } from "./useComposerAttachmentIntake";
+import {
+  type LocalFilePathFallbackEntry,
+  type LocalFilePathFallbackResult,
+  useComposerAttachmentIntake,
+} from "./useComposerAttachmentIntake";
 
 const compression = vi.hoisted(() => ({ prepare: vi.fn() }));
 vi.mock("../../lib/imageCompression", async (importOriginal) => ({
@@ -276,4 +281,203 @@ it("prepares a repeated paste without a tile, and still keeps a different image"
   expect(visiblePreparing(target)).toHaveLength(0);
   await act(() => different);
   expect(composerImagesRef.current).toHaveLength(2);
+});
+
+function oversizedFile(name: string, sizeBytes: number, type = "application/x-7z-compressed") {
+  const file = new File(["x"], name, { type });
+  Object.defineProperty(file, "size", { value: sizeBytes });
+  return file;
+}
+
+it("falls back to local file paths when files exceed attachment limits or fail compression", async () => {
+  const target = DraftId.make("intake-local-path-fallback");
+  const threadId = ThreadId.make("thread");
+  const limit = 1024 * 1024;
+  const setThreadError = vi.fn();
+  const addComposerFilesToDraft = vi.fn(() => ({ addedIds: [], committedIds: [] }));
+  const pathsByFile = new Map<File, string>();
+  const insertLocalFileFallbackPaths = vi.fn<
+    (
+      entries: ReadonlyArray<LocalFilePathFallbackEntry>,
+      options?: {
+        readonly selection?: { start: number; end: number };
+        readonly focus?: boolean;
+        readonly joiningPreparedImages?: boolean;
+      },
+    ) => Promise<LocalFilePathFallbackResult>
+  >(async (entries) => ({
+    inserted: true,
+    insertedCount: entries.length,
+    failedError: null,
+    active: true,
+  }));
+  const input = {
+    activeThreadId: threadId,
+    activePendingProgress: null,
+    activePendingIsResponding: false,
+    pendingUserInputs: [],
+    supportsQuestionAttachments: false,
+    isLiteralPendingAnswer: false,
+    projectSelectionRequired: false,
+    questionAttachmentTarget: null,
+    attachmentTargetKey: target,
+    fileStagingLimit: limit,
+    promptRef: { current: "" },
+    composerImagesRef: { current: [] },
+    composerFilesRef: { current: [] },
+    composerEditorRef: { current: null },
+    isRevertingCheckpointRef: { current: false },
+    setThreadError,
+    // Even at full attachment capacity, a local path fallback does not consume an upload slot.
+    countReservedAttachments: () => PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+    addComposerImage: () => [],
+    addComposerImagesToDraft: () => [],
+    addComposerFilesToDraft,
+    removeComposerImageFromDraft: () => {},
+    insertAttachmentReferences: () => false,
+    resolveLocalFileFallbackPath: (file) => pathsByFile.get(file) ?? null,
+    insertLocalFileFallbackPaths,
+  } satisfies IntakeInput;
+
+  let intake!: Intake;
+  await using _screen = await render(
+    <Harness
+      input={input}
+      ready={(value) => {
+        intake = value;
+      }}
+    />,
+  );
+
+  // Oversized local archive and huge local image both route to local path insertion.
+  const archive = oversizedFile("Fight Night Round 3 (USA).7z", limit + 1);
+  const hugePng = oversizedFile("panorama.png", MAX_COMPRESSIBLE_SOURCE_BYTES + 1, "image/png");
+  pathsByFile.set(archive, "/Users/test/Downloads/Fight Night Round 3 (USA).7z");
+  pathsByFile.set(hugePng, "/Users/test/Pictures/panorama.png");
+
+  const result = await act(() => intake.stageComposerAttachments([archive, hugePng]));
+  expect(result).toEqual({ inserted: true, staged: 2 });
+  expect(addComposerFilesToDraft).not.toHaveBeenCalled();
+  expect(setThreadError).toHaveBeenLastCalledWith(threadId, null);
+  expect(insertLocalFileFallbackPaths).toHaveBeenLastCalledWith(
+    [
+      expect.objectContaining({
+        path: "/Users/test/Downloads/Fight Night Round 3 (USA).7z",
+        fallbackError: "'Fight Night Round 3 (USA).7z' exceeds the 1 MB attachment limit.",
+      }),
+      expect.objectContaining({
+        path: "/Users/test/Pictures/panorama.png",
+        fallbackError: "'panorama.png' is too large to attach, even after compression.",
+      }),
+    ],
+    {},
+  );
+
+  // When fallback insertion fails (e.g. WSL path conversion fails), the original limit error surfaces.
+  insertLocalFileFallbackPaths.mockResolvedValueOnce({
+    inserted: false,
+    insertedCount: 0,
+    failedError: "'Fight Night Round 3 (USA).7z' exceeds the 1 MB attachment limit.",
+    active: true,
+  });
+  const failed = await act(() => intake.stageComposerAttachments([archive]));
+  expect(failed).toEqual({ inserted: false, staged: 0 });
+  expect(setThreadError).toHaveBeenLastCalledWith(
+    threadId,
+    "'Fight Night Round 3 (USA).7z' exceeds the 1 MB attachment limit.",
+  );
+
+  // A synthetic oversized file (no local disk path) still fails with the attachment limit error.
+  const synthetic = oversizedFile("synthetic.bin", limit + 1, "application/octet-stream");
+  insertLocalFileFallbackPaths.mockClear();
+  const nonLocal = await act(() => intake.stageComposerAttachments([synthetic]));
+  expect(nonLocal).toEqual({ inserted: false, staged: 0 });
+  expect(insertLocalFileFallbackPaths).not.toHaveBeenCalled();
+  expect(setThreadError).toHaveBeenLastCalledWith(
+    threadId,
+    `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`,
+  );
+});
+
+it("falls back to a local path when image compression fails as too-large without cancelling a held send", async () => {
+  const target = DraftId.make("intake-compressed-image-path-fallback");
+  const threadId = ThreadId.make("thread");
+  const store = useComposerDraftStore.getState();
+  using _draft = { [Symbol.dispose]: () => store.clearComposerContent(target) };
+  const resumeCompression = deferred<void>();
+  compression.prepare.mockReset().mockImplementation(async () => {
+    await resumeCompression.promise;
+    return { ok: false as const, reason: "too-large" as const };
+  });
+  const setThreadError = vi.fn();
+  const insertLocalFileFallbackPaths = vi.fn(async () => ({
+    inserted: true,
+    insertedCount: 1,
+    failedError: null,
+    active: true,
+  }));
+  const gif = new File([new Uint8Array(256)], "huge.gif", { type: "image/gif" });
+  let intake!: Intake;
+  let holdSend!: ReturnType<typeof useSubmitAfterPreparingImages>;
+  const send = vi.fn();
+  await using _screen = await render(
+    <>
+      <Harness
+        input={{
+          activeThreadId: threadId,
+          activePendingProgress: null,
+          activePendingIsResponding: false,
+          pendingUserInputs: [],
+          supportsQuestionAttachments: false,
+          isLiteralPendingAnswer: false,
+          projectSelectionRequired: false,
+          questionAttachmentTarget: null,
+          attachmentTargetKey: target,
+          fileStagingLimit: 1024 * 1024,
+          promptRef: { current: "" },
+          composerImagesRef: { current: [] },
+          composerFilesRef: { current: [] },
+          composerEditorRef: { current: null },
+          isRevertingCheckpointRef: { current: false },
+          setThreadError,
+          countReservedAttachments: () => 0,
+          addComposerImage: () => [],
+          addComposerImagesToDraft: () => [],
+          addComposerFilesToDraft: () => ({ addedIds: [], committedIds: [] }),
+          removeComposerImageFromDraft: () => {},
+          insertAttachmentReferences: () => false,
+          resolveLocalFileFallbackPath: (file) => (file === gif ? "/tmp/huge.gif" : null),
+          insertLocalFileFallbackPaths,
+        }}
+        ready={(value) => {
+          intake = value;
+        }}
+      />
+      <SendProbe
+        target={target}
+        ready={(value) => {
+          holdSend = value;
+        }}
+      />
+    </>,
+  );
+
+  const attaching = intake.stageComposerAttachments([gif]);
+  expect(holdSend(send)).toBe(true);
+  await act(async () => {
+    resumeCompression.resolve();
+    const result = await attaching;
+    expect(result).toEqual({ inserted: true, staged: 1 });
+  });
+  expect(insertLocalFileFallbackPaths).toHaveBeenCalledWith(
+    [
+      expect.objectContaining({
+        path: "/tmp/huge.gif",
+        fallbackError: "'huge.gif' is too large to attach, even after compression.",
+      }),
+    ],
+    { joiningPreparedImages: true },
+  );
+  expect(send).toHaveBeenCalledOnce();
+  expect(setThreadError).toHaveBeenLastCalledWith(threadId, null);
 });

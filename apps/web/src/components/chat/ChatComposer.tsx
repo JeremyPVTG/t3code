@@ -65,7 +65,12 @@ import { formatComposerModelMention } from "@t3tools/client-runtime/composer-mod
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
-import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
+import {
+  canFallbackLocalFileToPath,
+  type FolderDropTarget,
+  folderDropTarget,
+  resolveLocalFilePath,
+} from "./folderDrop";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
@@ -297,6 +302,7 @@ import { Kbd } from "../ui/kbd";
 import { useSoftwareKeyboardOpen } from "../../hooks/useSoftwareKeyboardOpen";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { usePanelAnimationSettings } from "../../panelAnimations";
+import { readHostEnvironmentId } from "../../state/primaryEnvironment";
 import {
   readEnvironmentScope,
   readPreparedConnection,
@@ -319,11 +325,16 @@ import { useComposerProviderModel } from "./useComposerProviderModel";
 import { useComposerImageGroups } from "./useComposerImageGroups";
 import { type QueuedMessageStashMove, useComposerStash } from "./useComposerStash";
 import { useComposerContextImport } from "./useComposerContextImport";
-import { useComposerAttachmentIntake } from "./useComposerAttachmentIntake";
+import {
+  type LocalFilePathFallbackEntry,
+  type LocalFilePathFallbackResult,
+  useComposerAttachmentIntake,
+} from "./useComposerAttachmentIntake";
 import { isQueuedFileAttachment, isQueuedImageAttachment } from "./queuedMessageEdit";
 import {
   cancelHeldComposerSend,
   countPreparingComposerImages,
+  joinPreparedImagesToDraft,
   useComposerSendHeld,
   usePreparingComposerImages,
   useSubmitAfterPreparingImages,
@@ -768,6 +779,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     attachmentTargetKeyRef.current = attachmentTargetKey;
   });
   const composerMountedRef = useRef(true);
+  const pendingReplacementCursorRef = useRef<{ value: string; expandedCursor: number } | null>(
+    null,
+  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks unmount so an awaited folder conversion cannot write into ChatView's reused promptRef
   useLayoutEffect(() => {
     composerMountedRef.current = true;
@@ -1997,6 +2011,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
     }
     promptRef.current = next.text;
+    pendingReplacementCursorRef.current = {
+      value: next.text,
+      expandedCursor: nextExpandedCursor,
+    };
     const activePendingQuestion = activePendingProgress?.activeQuestion;
     if (activePendingQuestion && activePendingUserInput) {
       onChangeActivePendingUserInputCustomAnswer(
@@ -3001,7 +3019,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       text = importPastedComposerText(options.clipboardPaste, importContextFragment);
     }
     const prompt = promptRef.current;
-    const cursor = position === "cursor" ? readComposerSnapshot().expandedCursor : prompt.length;
+    const editorSnapshot = position === "cursor" ? composerEditorRef.current?.readSnapshot() : null;
+    const pendingCursor = pendingReplacementCursorRef.current;
+    const cursor =
+      position === "cursor"
+        ? editorSnapshot && editorSnapshot.value === prompt
+          ? editorSnapshot.expandedCursor
+          : pendingCursor?.value === prompt
+            ? pendingCursor.expandedCursor
+            : readComposerSnapshot().expandedCursor
+        : prompt.length;
     const needsLeadingSpace =
       (options?.ensureLeadingBoundary ?? false) &&
       cursor > 0 &&
@@ -3062,6 +3089,172 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
   };
 
+  const resolveFolderTarget = () =>
+    folderDropTarget({
+      localEnvironmentDisabled: isLocalEnvironmentDisabled(),
+      environmentId,
+      primaryEnvironmentId,
+      hostEnvironmentId: readHostEnvironmentId(),
+      connection: readPreparedConnection(environmentId),
+      isDesktopRenderer: window.desktopBridge !== undefined,
+      primaryRunsInWsl:
+        window.desktopBridge
+          ?.getLocalEnvironmentBootstraps()
+          .some(
+            (bootstrap) =>
+              bootstrap.id === PRIMARY_LOCAL_ENVIRONMENT_ID &&
+              typeof bootstrap.runningDistro === "string",
+          ) === true,
+    });
+
+  const resolveLocalFileFallbackPath = (file: File): string | null => {
+    if (
+      !canFallbackLocalFileToPath({
+        runtimeMode: compatibleRuntimeMode,
+        runtimeModeCeilingDenial,
+        runtimeModeLimits,
+        canInsertComposerText,
+        target: resolveFolderTarget(),
+      })
+    ) {
+      return null;
+    }
+    return resolveLocalFilePath(file, window.desktopBridge?.getPathForFile);
+  };
+
+  const commitLocalFileFallbackPaths = (
+    paths: ReadonlyArray<string>,
+    options?: {
+      readonly selection?: { start: number; end: number };
+      readonly focus?: boolean;
+      readonly joiningPreparedImages?: boolean;
+    },
+  ): boolean => {
+    if (
+      paths.length === 0 ||
+      !canFallbackLocalFileToPath({
+        runtimeMode: compatibleRuntimeMode,
+        runtimeModeCeilingDenial,
+        runtimeModeLimits,
+        canInsertComposerText,
+        target: resolveFolderTarget(),
+      })
+    ) {
+      return false;
+    }
+    const text = `${paths
+      .map((path) => (isLiteralPendingAnswer ? path : serializeComposerFileLink(path)))
+      .join(" ")} `;
+    const insert = () => {
+      if (options?.selection) {
+        const prompt = promptRef.current;
+        const needsLeadingSpace =
+          options.selection.start > 0 && !/\s/.test(prompt[options.selection.start - 1] ?? "");
+        const rangeEnd = extendReplacementRangeForTrailingSpace(
+          prompt,
+          options.selection.end,
+          text,
+        );
+        return applyPromptReplacementStable(
+          options.selection.start,
+          rangeEnd,
+          needsLeadingSpace ? ` ${text}` : text,
+          options.focus === false ? { focusEditorAfterReplace: false } : undefined,
+        );
+      }
+      return insertComposerTextStable(text, "cursor", {
+        ensureLeadingBoundary: true,
+        ...(options?.focus === undefined ? {} : { focus: options.focus }),
+      });
+    };
+    const inserted = options?.joiningPreparedImages ? joinPreparedImagesToDraft(insert) : insert();
+    if (inserted && isComposerCollapsedMobile) {
+      expandMobileComposer();
+    }
+    return inserted;
+  };
+  const commitLocalFileFallbackPathsStable = useStableCallback(commitLocalFileFallbackPaths);
+
+  const insertLocalFileFallbackPaths = async (
+    entries: ReadonlyArray<LocalFilePathFallbackEntry>,
+    options?: {
+      readonly selection?: { start: number; end: number };
+      readonly focus?: boolean;
+      readonly joiningPreparedImages?: boolean;
+    },
+  ): Promise<LocalFilePathFallbackResult> => {
+    if (entries.length === 0) {
+      return { inserted: false, insertedCount: 0, failedError: null, active: true };
+    }
+    const target = resolveFolderTarget();
+    if (
+      !canFallbackLocalFileToPath({
+        runtimeMode: compatibleRuntimeMode,
+        runtimeModeCeilingDenial,
+        runtimeModeLimits,
+        canInsertComposerText,
+        target,
+      })
+    ) {
+      return {
+        inserted: false,
+        insertedCount: 0,
+        failedError: entries[entries.length - 1]?.fallbackError ?? null,
+        active: true,
+      };
+    }
+    const draftKey = attachmentTargetKeyRef.current;
+    const resolvedPaths: string[] = [];
+    let failedError: string | null = null;
+    if (typeof target === "string") {
+      for (const entry of entries) {
+        resolvedPaths.push(entry.path);
+      }
+    } else {
+      const bridge = window.desktopBridge;
+      pendingDraftWork.begin(draftKey);
+      const converted = await Promise.all(
+        entries.map(
+          (entry) =>
+            bridge
+              ?.toLocalBackendPath(target.wslBackendId, entry.path)
+              .catch(() => null)
+              .then((path) => path ?? null) ?? Promise.resolve(null),
+        ),
+      ).finally(() => pendingDraftWork.end(draftKey));
+      if (!composerMountedRef.current || attachmentTargetKeyRef.current !== draftKey) {
+        return { inserted: false, insertedCount: 0, failedError: null, active: false };
+      }
+      for (let index = 0; index < entries.length; index += 1) {
+        const path = converted[index] ?? null;
+        if (path !== null) {
+          resolvedPaths.push(path);
+        } else {
+          failedError = entries[index]!.fallbackError;
+        }
+      }
+    }
+    if (resolvedPaths.length === 0) {
+      return { inserted: false, insertedCount: 0, failedError, active: true };
+    }
+    const inserted = commitLocalFileFallbackPathsStable(resolvedPaths, options);
+    if (!inserted) {
+      return {
+        inserted: false,
+        insertedCount: 0,
+        failedError: entries[entries.length - 1]?.fallbackError ?? failedError,
+        active: true,
+      };
+    }
+    return {
+      inserted: true,
+      insertedCount: resolvedPaths.length,
+      failedError,
+      active: true,
+    };
+  };
+  const insertLocalFileFallbackPathsStable = useStableCallback(insertLocalFileFallbackPaths);
+
   const { addComposerAttachments, stageComposerAttachments, removeComposerImage, foldPastedText } =
     useComposerAttachmentIntake({
       activeThreadId,
@@ -3086,6 +3279,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       addComposerFilesToDraft,
       removeComposerImageFromDraft,
       insertAttachmentReferences,
+      resolveLocalFileFallbackPath,
+      insertLocalFileFallbackPaths: insertLocalFileFallbackPathsStable,
     });
 
   const addComposerAttachmentsAndFocus = (files: File[]) => {
@@ -3154,23 +3349,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (!insertedAny) focusComposer();
   };
 
-  const resolveFolderTarget = () =>
-    folderDropTarget({
-      localEnvironmentDisabled: isLocalEnvironmentDisabled(),
-      environmentId,
-      primaryEnvironmentId,
-      connection: readPreparedConnection(environmentId),
-      isDesktopRenderer: window.desktopBridge !== undefined,
-      primaryRunsInWsl:
-        window.desktopBridge
-          ?.getLocalEnvironmentBootstraps()
-          .some(
-            (bootstrap) =>
-              bootstrap.id === PRIMARY_LOCAL_ENVIRONMENT_ID &&
-              typeof bootstrap.runningDistro === "string",
-          ) === true,
-    });
-
   const addFolderPaths = (
     folders: readonly { readonly name: string; readonly path: string | null }[],
     target: FolderDropTarget,
@@ -3196,7 +3374,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     addFolderPaths(
       folders.map((folder) => ({
         name: folder.name,
-        path: resolveDroppedFolderPath(folder, getPathForFile),
+        path: resolveLocalFilePath(folder, getPathForFile),
       })),
       target,
       attachmentTargetKeyRef.current,
